@@ -1,0 +1,25 @@
+[project]
+name = "motion-skills"
+version = "0.1.0"
+description = "Run DMP skills on a Viam arm"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "viam-sdk>=0.85.2",
+    "numpy>=1.26",
+    "movement-primitives>=0.9",
+    "pytransform3d>=3.6",
+]
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-asyncio>=0.23"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/motion_skills"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"

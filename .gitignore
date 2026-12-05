@@ -1,0 +1,5 @@
+.venv/
+__pycache__/
+*.pyc
+dist/
+module.tar.gz
