@@ -80,3 +80,9 @@ def test_resample_stretches_time():
     r = [np.eye(3)] * 11
     p2, r2 = resample(p, r, 2.0)
     assert len(p2) == 21 and np.allclose(p2[-1], p[-1]) and np.allclose(p2[1], [5, 0, 0])
+
+
+def test_resample_keeps_the_endpoint_for_fractional_factors():
+    p = np.column_stack([np.linspace(0, 100, 11), np.zeros(11), np.zeros(11)])
+    p2, _ = resample(p, [np.eye(3)] * 11, 1.37)
+    assert np.allclose(p2[-1], p[-1])

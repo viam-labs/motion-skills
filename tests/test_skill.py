@@ -3,7 +3,7 @@ import copy
 
 import pytest
 
-from motion_skills.skill import SkillError, from_dict, resolve_params
+from motion_skills.skill import SkillError, from_dict, load, resolve_params
 
 POS_FIT = {"type": "position", "dt": 0.01, "n_weights": 2, "duration_s": 1.0,
            "weights": [[0, 0], [0, 0], [0, 0]], "start": [0, 0, 90], "end": [0, 200, 90],
@@ -53,6 +53,17 @@ def test_valid_skill_loads():
     (lambda d: d["segments"][3].update(contact={"press_mm": 10}), "press_mm"),
     (lambda d: d["segments"][2].update(frame="world"), "replay"),
     (lambda d: d["segments"][0].update(action="squeeze"), "action"),
+    (lambda d: d["segments"][3].update(frame="spline"), "frame"),
+    (lambda d: d["segments"][2].update(poses=[[0, 0, 1]]), "rows of 7"),
+    (lambda d: d["segments"][3]["fit"].update(type="spline"), "fit type"),
+    (lambda d: d["segments"][3].update(scale={"w": "w_mm"}), "axis"),
+    (lambda d: d.update(segments=[d["segments"][0]]), "arm segment"),
+    (lambda d: d["params"]["w_mm"].update(demo=500), "w_mm"),
+    (lambda d: d["params"]["w_mm"].update(min=-100, max=100, demo=0), "w_mm"),
+    (lambda d: d["params"]["w_mm"].pop("max"), "w_mm"),
+    (lambda d: d["segments"][1].update(fit=POS_FIT), "must be cartesian"),
+    (lambda d: d.pop("name"), "name"),
+    (lambda d: d["segments"][0].pop("name"), "name"),
 ])
 def test_invalid_skills_are_rejected(mutate, message):
     with pytest.raises(SkillError, match=message):
@@ -67,3 +78,12 @@ def test_params_default_to_demo_and_are_range_checked():
         resolve_params(s, {"w_mm": 500})
     with pytest.raises(SkillError, match="unknown"):
         resolve_params(s, {"h_mm": 100})
+
+
+def test_load_bad_json_names_the_path(tmp_path):
+    f = tmp_path / "bad.json"
+    f.write_text("{nope")
+    with pytest.raises(SkillError, match="bad.json"):
+        load(f)
+    with pytest.raises(SkillError, match="missing.json"):
+        load(tmp_path / "missing.json")

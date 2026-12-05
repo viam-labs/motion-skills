@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 FORMAT = 1
@@ -59,20 +59,22 @@ class Skill:
 def load(path: str | Path) -> Skill:
     try:
         return from_dict(json.loads(Path(path).read_text()))
-    except SkillError as e:
+    except (SkillError, OSError, ValueError) as e:  # ValueError covers JSON decode errors
         raise SkillError(f"{path}: {e}") from None
 
 
 def from_dict(d: dict) -> Skill:
     if d.get("format") != FORMAT:
         raise SkillError(f"format must be {FORMAT}, got {d.get('format')!r}")
-    params = {k: Param(float(v["min"]), float(v["max"]), float(v["demo"])) for k, v in d.get("params", {}).items()}
+    params = {k: _param(k, v) for k, v in d.get("params", {}).items()}
     segs = [_segment(s) for s in d.get("segments", [])]
     if not any(s.is_arm for s in segs):
         raise SkillError("a skill needs at least one arm segment")
     for i, s in enumerate(segs):
         _check(s, params)
         if s.kind == "dmp" and s.frame == "world":
+            if s.fit["type"] != "cartesian":
+                raise SkillError(f"{s.name}: a world-frame dmp must be cartesian")
             nxt = segs[i + 1] if i + 1 < len(segs) else None
             if nxt is None or not nxt.is_arm:
                 raise SkillError(f"{s.name}: a world-frame dmp must be followed by an arm segment")
@@ -80,10 +82,24 @@ def from_dict(d: dict) -> Skill:
     for a, b in zip(arm, arm[1:]):
         if a.press_mm and b.press_mm and a.press_mm != b.press_mm:
             raise SkillError(f"{a.name}, {b.name}: consecutive pressed segments need the same press_mm")
+    if "name" not in d:
+        raise SkillError("a skill needs a name")
     return Skill(d["name"], d.get("goal", {}), params, segs, d.get("demo", {}))
 
 
+def _param(k: str, v: dict) -> Param:
+    try:
+        p = Param(float(v["min"]), float(v["max"]), float(v["demo"]))
+    except KeyError as e:
+        raise SkillError(f"param {k}: missing {e.args[0]}") from None
+    if not p.min <= p.demo <= p.max or p.demo == 0:
+        raise SkillError(f"param {k}: need min <= demo <= max and demo != 0")
+    return p
+
+
 def _segment(s: dict) -> Segment:
+    if "name" not in s:
+        raise SkillError("a segment needs a name")
     if s.get("kind") not in KINDS:
         raise SkillError(f"{s.get('name')}: kind must be one of {KINDS}, got {s.get('kind')!r}")
     return Segment(
@@ -137,6 +153,6 @@ def describe(skill: Skill) -> dict:
     """The skill as `{"skills": {}}` lists it."""
     return {
         "goal": skill.goal,
-        "params": {k: vars(p) for k, p in skill.params.items()},
+        "params": {k: asdict(p) for k, p in skill.params.items()},
         "segments": [s.name for s in skill.segments],
     }

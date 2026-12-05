@@ -100,9 +100,13 @@ def path_length(p: np.ndarray) -> float:
 
 def resample(p: np.ndarray, r: list[np.ndarray], factor: float):
     """The same path played `factor` times slower, at DT."""
+    if factor <= 0:
+        raise ValueError(f"factor must be positive, got {factor}")
     n = len(p)
     src = np.arange(n) * DT
     grid = np.arange(0.0, src[-1] * factor + 1e-9, DT) / factor
+    if grid[-1] < src[-1] - 1e-9:
+        grid = np.append(grid, src[-1])
     q = np.column_stack([np.interp(grid, src, p[:, k]) for k in range(3)])
     qs = [pr.quaternion_from_matrix(ri) for ri in r]
     out = []

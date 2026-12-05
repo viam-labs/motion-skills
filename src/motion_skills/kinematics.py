@@ -305,6 +305,7 @@ class Scene:
         r_ee, p_ee = frames[-1]
         tip = p_ee + r_ee[:, 2] * self.gripper_length_mm
         caps.append((p_ee, tip, self.gripper_radius_mm))
+
         def skipped(name: str) -> bool:
             return name in skip or name.split("/")[0] in skip
 

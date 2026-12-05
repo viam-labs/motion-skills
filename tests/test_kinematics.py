@@ -45,3 +45,19 @@ def test_scene_capsule_and_box_clearances_and_skip():
     # skipping by component skips every geometry of it
     assert set(scene.clearances(chain, HOME, skip=("cab",))) == {"table/top"}
     assert set(scene.clearances(chain, HOME, skip=("table/top",))) == {"cab/bar"}
+
+
+def test_capsule_clearance_value_along_tool_axis():
+    chain = Chain(UR5E)
+    r, p = chain.fk(HOME)
+    axis, perp = r[:, 2], r[:, 0]
+    tip = p + axis * 100.0
+    mid = tip + axis * 40.0
+    scene = Scene(
+        boxes=[],
+        capsules=[CapsuleObstacle("cab/bar", mid - perp * 50, mid + perp * 50, 7.5)],
+        gripper_length_mm=100.0,
+        gripper_radius_mm=20.0,
+        skip_links=tuple(link.name for link in chain.links),
+    )
+    assert np.isclose(scene.clearances(chain, HOME)["cab/bar"], 40.0 - 20.0 - 7.5, atol=1e-6)
