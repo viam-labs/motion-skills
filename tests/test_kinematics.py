@@ -1,0 +1,47 @@
+import json
+from pathlib import Path
+
+import numpy as np
+
+from motion_skills.kinematics import Box, CapsuleObstacle, Chain, Scene, segment_distance
+
+UR5E = json.loads((Path(__file__).parent / "fixtures" / "ur5e_kinematics.json").read_text())
+HOME = np.radians([-90.0, -90.0, 90.0, -90.0, -90.0, 0.0])
+
+
+def test_chain_from_dict_round_trips_ik():
+    chain = Chain(UR5E)
+    r, p = chain.fk(HOME)
+    q, ok = chain.ik(r, p + [10.0, 0.0, 0.0], HOME)
+    assert ok
+    assert np.allclose(chain.fk(q)[1], p + [10.0, 0.0, 0.0], atol=0.05)
+
+
+def test_segment_distance():
+    z = np.zeros(3)
+    assert segment_distance(z, np.array([1.0, 0, 0]), np.array([0.5, 1.0, 0]), np.array([0.5, 2.0, 0])) == 1.0
+    # parallel, offset
+    assert np.isclose(segment_distance(z, np.array([1.0, 0, 0]), np.array([0, 0, 2.0]), np.array([1.0, 0, 2.0])), 2.0)
+    # crossing
+    assert np.isclose(segment_distance(np.array([-1.0, 0, 0]), np.array([1.0, 0, 0]), np.array([0, -1.0, 0]), np.array([0, 1.0, 0])), 0.0)
+    # point-like segment
+    assert np.isclose(segment_distance(z, z, np.array([3.0, 4.0, 0]), np.array([3.0, 4.0, 0])), 5.0)
+
+
+def test_scene_capsule_and_box_clearances_and_skip():
+    chain = Chain(UR5E)
+    _, p = chain.fk(HOME)
+    below = p - [0.0, 0.0, 300.0]
+    scene = Scene(
+        boxes=[Box("table/top", below - [50, 50, 10], below + [50, 50, 0])],
+        capsules=[CapsuleObstacle("cab/bar", p + [0, -80, 260], p + [0, 80, 260], 7.5)],
+        gripper_length_mm=100.0,
+        gripper_radius_mm=20.0,
+        skip_links=("base_link", "shoulder_link"),
+    )
+    c = scene.clearances(chain, HOME)
+    assert set(c) == {"table/top", "cab/bar"}
+    assert all(np.isfinite(v) for v in c.values())
+    # skipping by component skips every geometry of it
+    assert set(scene.clearances(chain, HOME, skip=("cab",))) == {"table/top"}
+    assert set(scene.clearances(chain, HOME, skip=("table/top",))) == {"cab/bar"}
