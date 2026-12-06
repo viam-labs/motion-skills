@@ -21,10 +21,6 @@
      "table"
     ],
     "floor_z_mm": 0,
-    "tool": {
-     "length_mm": 20,
-     "radius_mm": 50
-    },
     "min_clearance_mm": 10,
     "playback": {
      "waypoint_ms": 20,
