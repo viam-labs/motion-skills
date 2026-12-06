@@ -140,13 +140,14 @@ def plan(chain: Chain, q0: np.ndarray, skill: Skill, params: dict, goal: Pose, s
     current = chain.fk(q0)
     factors: dict[str, float] = {}
     for _ in range(4):  # retime rounds: one or two settle in practice
+        applied = dict(factors)
         steps = place(skill, params, goal, current, factors)
         out, changed = _solve(chain, q0, steps, scene, goal_owner, limits, factors)
         if not changed:
             break
     if changed:  # the joint paths were solved at older factors: don't report them as ok
         out.failed.append(checks.fail("speed", "", 0, "retiming to max_joint_deg_s didn't settle"))
-    out.retimed = {k: v for k, v in factors.items() if v > 1.0}
+    out.retimed = {k: v for k, v in applied.items() if v > 1.0}
     return out
 
 
@@ -157,13 +158,17 @@ def _solve(chain, q0, steps, scene, goal_owner, limits, factors) -> tuple[Plan, 
     changed = False
 
     def add(f):
-        if f and f["check"] not in seen:
-            seen.add(f["check"])
-            plan_.failed.append(f)
+        nonlocal bad
+        if f:
+            bad = bad or f["check"] in ("reach", "limits", "flip")
+            if f["check"] not in seen:
+                seen.add(f["check"])
+                plan_.failed.append(f)
 
     for st in steps:
         if st.kind != "arm":
             continue
+        bad = False
         if st.seg.kind == "replay" and np.linalg.norm(st.p[0] - end_prev) > checks.CONTINUITY_MM:
             add(checks.fail("continuity", st.name, 0,
                             f"starts {np.linalg.norm(st.p[0] - end_prev):.1f} mm from the previous end"))
@@ -172,8 +177,8 @@ def _solve(chain, q0, steps, scene, goal_owner, limits, factors) -> tuple[Plan, 
             add(checks.fail("reach", st.name, *reach))
         add(checks.limits_failure(st.name, chain, st.q))
         add(checks.flip_failures(st.name, st.q, q_prev, limits.flip_step_deg))
-        peak = checks.peak_speed_deg_s(st.q, q_prev)
-        if peak > limits.max_joint_deg_s * 1.001 and "flip" not in seen:
+        peak = checks.peak_speed_deg_s(st.q, st.q[0])  # in-segment only; the boundary step is the flip check's
+        if peak > limits.max_joint_deg_s * 1.001 and not bad:
             factors[st.name] = factors.get(st.name, 1.0) * peak / limits.max_joint_deg_s * 1.02
             changed = True
         skip = (goal_owner,) if (st.contact and goal_owner) else ()

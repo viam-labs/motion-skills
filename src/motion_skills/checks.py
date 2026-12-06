@@ -52,7 +52,7 @@ def peak_speed_deg_s(q: np.ndarray, q_prev: np.ndarray) -> float:
 def clearance_failure(segment: str, chain: Chain, q: np.ndarray, scene: Scene, skip: tuple[str, ...],
                       min_mm: float) -> tuple[dict | None, float]:
     """Sampled at no more than 100 points plus the last. Returns (failure, closest mm)."""
-    idx = list(range(0, len(q), max(1, len(q) // 100))) + [len(q) - 1]
+    idx = list(np.unique(np.linspace(0, len(q) - 1, min(len(q), 100)).astype(int))) + [len(q) - 1]
     closest = np.inf
     for i in idx:
         for name, c in scene.clearances(chain, q[i], skip).items():

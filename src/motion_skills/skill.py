@@ -76,8 +76,8 @@ def from_dict(d: dict) -> Skill:
             if s.fit["type"] != "cartesian":
                 raise SkillError(f"{s.name}: a world-frame dmp must be cartesian")
             nxt = segs[i + 1] if i + 1 < len(segs) else None
-            if nxt is None or not nxt.is_arm:
-                raise SkillError(f"{s.name}: a world-frame dmp must be followed by an arm segment")
+            if nxt is None or not nxt.is_arm or nxt.frame != "goal":
+                raise SkillError(f"{s.name}: a world-frame dmp must be followed by a goal-frame arm segment")
     arm = [s for s in segs if s.is_arm]
     for a, b in zip(arm, arm[1:]):
         if a.press_mm and b.press_mm and a.press_mm != b.press_mm:

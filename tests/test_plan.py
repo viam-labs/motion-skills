@@ -7,7 +7,7 @@ import numpy as np
 import pytransform3d.rotations as pr
 
 from motion_skills.dmp import DT, fit_cartesian, fit_position
-from motion_skills.kinematics import Box, CapsuleObstacle, Chain, Scene, matrix_to_ov
+from motion_skills.kinematics import Box, CapsuleObstacle, Chain, Scene, angle_between_deg, matrix_to_ov, rot_z
 from motion_skills.plan import Limits, place, plan
 from motion_skills.skill import from_dict
 
@@ -64,6 +64,17 @@ def test_place_chains_segments_and_applies_press():
     # keep_speed: 1.5x the path, 1.5x the time
     assert abs(len(arm[2].p) - 1.5 * 200) <= 3
     assert steps[-1].kind == "gripper" and steps[-1].action == "open"
+
+
+def test_rotated_goal_places_in_goal_frame():
+    rg, pg = rot_z(np.radians(140.0)), GOAL[1]
+    approach, press, wipe = [s for s in place(wipe_skill(), {"w_mm": 300.0}, (rg, pg), CHAIN.fk(READY)) if s.kind == "arm"]
+    assert np.allclose(approach.p[-1], pg + [0, 0, 125], atol=0.5)
+    assert np.allclose(wipe.p[0], press.p[-1], atol=0.5)
+    assert np.isclose(np.ptp((wipe.p - pg) @ rg[:, 0]), 300.0, rtol=0.02)
+    assert np.allclose(wipe.p[:, 2], pg[2] + 75, atol=0.5)
+    for r in wipe.r:
+        assert angle_between_deg(r, rg @ R_DOWN) < 0.5
 
 
 def test_plan_passes_with_contact_exemption_and_fails_without():
