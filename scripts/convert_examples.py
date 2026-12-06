@@ -27,7 +27,7 @@ def handle_frame(d, cabinet_frame, drawer):
     return rc, pc + rc @ np.array([d.HANDLE_OUT_MM, 0.0, d.HANDLE_Z_MM[drawer]])
 
 
-def drawer(d, checkout):
+def drawer(d):
     rec = json.loads(d.DEMO_FILE.read_text())
     cabinets = d.cabinets_from_config()
     demo = d.load_demo(rec)
@@ -62,7 +62,7 @@ def drawer(d, checkout):
     return skill, ref
 
 
-def wipe(d, w):
+def wipe(w):
     rec = json.loads(w.DEMO_FILE.read_text())
     import kinematics as k  # the examples' own copy, which loads the UR5e from the checkout
     chain = k.Chain()
@@ -98,12 +98,15 @@ def wipe(d, w):
         plans = {"approach": approach.p_mm, "approach_R": np.array(approach.r), "press": press.p_mm}
         ref[f"wipe/{W}x{H}/wipe"] = w.patch_to_world(y)
         ref[f"wipe/{W}x{H}/duration_s"] = np.array((len(y) - 1) * DT)
-        for k, v in plans.items():
-            ref[f"wipe/{W}x{H}/{k}"] = v
+        for name, v in plans.items():
+            ref[f"wipe/{W}x{H}/{name}"] = v
     return skill, ref
 
 
 def main():
+    if len(sys.argv) != 2:
+        print("usage: uv run scripts/convert_examples.py <viam-mujoco-sim checkout>", file=sys.stderr)
+        sys.exit(2)
     checkout = Path(sys.argv[1]).expanduser().resolve()
     sys.path.insert(0, str(checkout / "examples" / "dmp"))
     import dmp_skill as d
@@ -111,8 +114,8 @@ def main():
 
     ref = {}
     (ROOT / "skills").mkdir(exist_ok=True)
-    for name, (skill, r) in {"drawer_open": drawer(d, checkout), "wipe_patch": wipe(d, w)}.items():
-        (ROOT / "skills" / f"{name}.json").write_text(json.dumps(skill))
+    for name, (skill, r) in {"drawer_open": drawer(d), "wipe_patch": wipe(w)}.items():
+        (ROOT / "skills" / f"{name}.json").write_text(json.dumps(skill, indent=1) + "\n")
         ref.update(r)
     np.savez_compressed(ROOT / "tests" / "fixtures" / "reference_paths.npz", **ref)
     print("wrote", ", ".join(sorted(p.name for p in (ROOT / "skills").glob("*.json"))))
