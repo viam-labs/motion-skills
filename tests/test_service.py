@@ -122,7 +122,7 @@ async def test_visual_goal_uses_the_found_object():
     out = await r.do({"plan": {"skill": "wipe_patch", "params": {},
                                "goal": {"vision": "finder", "camera": "cam", "label": "handle", "frame": "table",
                                         "near": {"x": p[0], "y": p[1], "z": p[2]}, "within_mm": 50, "front": "+x"}}})
-    assert out["goal"]["source"] == "vision" and abs(out["goal"]["distance_mm"] - 5.0) < 1e-6
+    assert out["goal"]["source"] == "vision" and set(out["goal"]["pose"]) == set("xyz") and abs(out["goal"]["distance_mm"] - 5.0) < 1e-6
 
 
 async def test_visual_goal_bad_front_rejected():
@@ -205,3 +205,74 @@ async def test_visual_goal_unknown_vision_rejected():
     out = await runner().do({"plan": {"skill": "wipe_patch", "params": {},
                                       "goal": {"vision": "other", "camera": "c", "label": "x", "frame": "table", "near": {}}}})
     assert not out["ok"] and "other" in out["error"]
+
+
+# --- review fixes
+
+def _cfg(**extra):
+    from viam.proto.app.robot import ComponentConfig
+    from viam.utils import dict_to_struct
+
+    attrs = {"arm": "arm", "tool": {"length_mm": 20, "radius_mm": 50}, **extra}
+    return ComponentConfig(name="skills", api="rdk:service:generic", model="viam-labs:motion-skills:dmp",
+                           attributes=dict_to_struct(attrs))
+
+
+async def test_new_builds_the_runner():
+    from viam.proto.common import ResourceName
+    from viam.resource.registry import Registry
+
+    arm = FakeArm()
+    creator = Registry.lookup_resource_creator(svc_mod.Generic.API, svc_mod.DmpSkills.MODEL)
+    res = creator(_cfg(skills={"wipe_patch": str(ROOT / "skills" / "wipe_patch.json")}),
+                  {ResourceName(namespace="rdk", type="component", subtype="arm", name="arm"): arm})
+    assert "wipe_patch" in await res.do_command({"skills": {}})
+
+
+async def test_close_cancels_a_run_and_stops_the_arm():
+    r = runner()
+    slow = asyncio.Event()
+
+    async def blocked(*a, **k):
+        await slow.wait()
+
+    r.arm.move_through_joint_positions = blocked
+    first = asyncio.create_task(r.do({"run": {"skill": "wipe_patch", "goal": GOAL, "params": {}}}))
+    await asyncio.sleep(0.5)
+    res = svc_mod.DmpSkills("skills")
+    res.runner = r
+    r.arm.calls.clear()
+    await res.close()
+    out = await first
+    assert "stopped" in out["error"] and ("stop",) in r.arm.calls
+
+
+async def test_ordinary_errors_come_back_as_results():
+    class Boom(FakeState):
+        async def goal_pose(self, goal):
+            raise RuntimeError("frame table not found")
+
+    out = await runner(Boom()).do({"plan": {"skill": "wipe_patch", "goal": GOAL, "params": {}}})
+    assert not out["ok"] and "RuntimeError: frame table not found" in out["error"]
+
+
+async def test_goal_not_found_has_the_failed_shape():
+    out = await runner(FakeState(objects=[])).do({"plan": {"skill": "wipe_patch", "params": {},
+        "goal": {"vision": "finder", "camera": "c", "label": "x", "frame": "table", "near": {}}}})
+    assert not out["ok"] and out["failed"][0]["check"] == "goal" and out["failed"][0]["detail"] == out["error"]
+
+
+async def test_request_shape_validated():
+    out = await runner().do({"plan": {"goal": GOAL}})
+    assert "needs a skill" in out["error"]
+    out = await runner().do({"plan": {"skill": "wipe_patch", "goal": {"frame": "table"}}})
+    assert "pose or a vision" in out["error"]
+
+
+def test_validate_config_types():
+    for extra, msg in (({"skills": []}, "skills must be"), ({"playback": 3}, "playback must be"),
+                       ({"min_clearance_mm": "x"}, "min_clearance_mm must be a number")):
+        with pytest.raises(ValueError, match=msg):
+            svc_mod.DmpSkills.validate_config(_cfg(**extra))
+    with pytest.raises(ValueError, match="tool.length_mm must be a number"):
+        svc_mod.DmpSkills.validate_config(_cfg(tool={"length_mm": "a", "radius_mm": 1}))

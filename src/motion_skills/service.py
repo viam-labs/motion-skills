@@ -8,7 +8,6 @@ from typing import Any, ClassVar, Mapping, Sequence
 
 import numpy as np
 from viam.components.arm import Arm
-from viam.components.gripper import Gripper
 from viam.logging import getLogger
 from viam.proto.app.robot import ComponentConfig
 from viam.proto.common import KinematicsFileFormat, Pose, PoseInFrame, ResourceName
@@ -20,7 +19,7 @@ from viam.services.vision import VisionClient
 from viam.utils import struct_to_dict
 
 from . import goal as goal_mod
-from .kinematics import Box, CapsuleObstacle, Chain, Scene, matrix_to_ov, ov_to_matrix
+from .kinematics import Box, CapsuleObstacle, Chain, Scene, ov_to_matrix
 from .plan import Limits, plan
 from .playback import PlaybackError, play
 from .skill import SkillError, describe, load, resolve_params
@@ -31,11 +30,6 @@ MODULE = None  # set by main.py: the running Module, for its parent connection
 
 def _pose_rp(p: Pose):
     return ov_to_matrix(p.o_x, p.o_y, p.o_z, p.theta), np.array([p.x, p.y, p.z])
-
-
-def _pose(r, p) -> Pose:
-    ox, oy, oz, th = matrix_to_ov(r)
-    return Pose(x=p[0], y=p[1], z=p[2], o_x=ox, o_y=oy, o_z=oz, theta=th)
 
 
 class MachineState:
@@ -121,8 +115,7 @@ class MachineState:
         svc = VisionClient.from_robot(self.parent, vision)
         out = []
         for obj in await svc.get_object_point_clouds(camera):
-            frame = obj.geometries.reference_frame or camera
-            r, p = await self._to_base(frame, Pose(o_z=1))
+            r, p = await self._to_base(camera, Pose(o_z=1))  # the points are in the camera's frame
             pts = goal_mod.parse_pcd(obj.point_cloud) * 1000.0  # Viam point clouds are in metres
             label = obj.geometries.geometries[0].label if obj.geometries.geometries else ""
             out.append((label, pts @ r.T + p))
@@ -147,17 +140,26 @@ class Runner:
             return {name: describe(s) for name, s in self.skills.items()}
         if "stop" in command:
             self.cancel()
-            await self.arm.stop()
+            try:
+                await self.arm.stop()
+            except Exception as e:
+                return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+            LOGGER.info("stop")
             return {"ok": True}
         if "plan" in command:
             return await self._go(command["plan"], move=False)
         if "run" in command:
+            LOGGER.info("run start")
             if self.running:
                 return {"ok": False, "error": "a run is in progress"}
             self.run_task = asyncio.ensure_future(self._go(command["run"], move=True))
             try:
-                return await asyncio.shield(self.run_task)
+                out = await asyncio.shield(self.run_task)
+                LOGGER.info("run finished: %s", "ok" if out.get("ok") else out.get("error", "failed"))
+                return out
             except asyncio.CancelledError:
+                if not self.run_task.cancelled():
+                    raise  # this handler was cancelled, not the run
                 return {"ok": False, "error": "stopped"}
         return {"ok": False, "error": f"unknown command {sorted(command)}"}
 
@@ -173,6 +175,8 @@ class Runner:
     async def _goal(self, goal: dict):
         obstacles = self.config.get("obstacles", [])
         if "vision" not in goal:
+            if "pose" not in goal:
+                raise SkillError("goal needs a pose or a vision object")
             pose, _ = await self.state.goal_pose(goal)
             return pose, await self.state.owner(goal.get("frame", "world"), obstacles), {"source": "pose"}
         if goal["vision"] not in self.config.get("vision", []):
@@ -188,12 +192,14 @@ class Runner:
             front = rot[:, "xyz".index(f[1])] * (1.0 if f[0] == "+" else -1.0)
         objects = await self.state.vision_objects(goal["vision"], goal["camera"])
         centre, dist = goal_mod.pick(objects, goal["label"], near_pose[1], float(goal.get("within_mm", 100)), front)
-        found = {"source": "vision", "pose": [round(float(v), 1) for v in centre], "distance_mm": round(float(dist), 1)}
+        found = {"source": "vision", "pose": dict(zip("xyz", (round(float(v), 1) for v in centre))), "distance_mm": round(float(dist), 1)}
         return (rot, centre), await self.state.owner(frame, obstacles), found
 
     async def _go(self, req: Mapping[str, Any], move: bool) -> dict:
         try:
-            skill = self.skills.get(req.get("skill"))
+            if "skill" not in req:
+                raise SkillError(f"plan/run needs a skill (have {sorted(self.skills)})")
+            skill = self.skills.get(req["skill"])
             if skill is None:
                 raise SkillError(f"unknown skill {req.get('skill')!r}; have {sorted(self.skills)}")
             params = resolve_params(skill, req.get("params", {}))
@@ -204,8 +210,12 @@ class Runner:
             scene.gripper_length_mm, scene.gripper_radius_mm = float(tool["length_mm"]), float(tool["radius_mm"])
             scene.skip_links = tuple(self.config.get("skip_links", ("base_link", "shoulder_link")))
             p = await asyncio.to_thread(plan, chain, q0, skill, params, goal, scene, owner, self.limits())
-        except (SkillError, goal_mod.GoalError, KeyError) as e:
+        except goal_mod.GoalError as e:
+            return {"ok": False, "failed": [{"check": "goal", "segment": None, "t_s": 0, "detail": str(e)}], "error": str(e)}
+        except SkillError as e:
             return {"ok": False, "error": str(e)}
+        except Exception as e:  # ordinary errors come back as results; CancelledError isn't one
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
         out = {**p.summary(), "goal": found}
         if not move or not p.ok:
             return out
@@ -224,12 +234,33 @@ class DmpSkills(Generic, EasyResource):
     MODEL: ClassVar[Model] = Model(ModelFamily("viam-labs", "motion-skills"), "dmp")
 
     @classmethod
+    def new(cls, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]):
+        self = super().new(config, dependencies)  # only cls(name); the module never calls reconfigure itself
+        self.reconfigure(config, dependencies)
+        return self
+
+    async def close(self) -> None:
+        runner = getattr(self, "runner", None)
+        if runner is not None and runner.running:
+            runner.cancel()
+            await runner.arm.stop()
+
+    @classmethod
     def validate_config(cls, config: ComponentConfig) -> tuple[Sequence[str], Sequence[str]]:
         a = struct_to_dict(config.attributes)
         if not a.get("arm"):
             raise ValueError("arm is required")
+        for key in ("skills", "tool", "playback"):
+            if not isinstance(a.get(key, {}), dict):
+                raise ValueError(f"{key} must be an object")
         if "tool" not in a or not {"length_mm", "radius_mm"} <= set(a["tool"]):
             raise ValueError("tool needs length_mm and radius_mm")
+        nums = [("tool." + k, a["tool"][k]) for k in ("length_mm", "radius_mm")]
+        nums += [("playback." + k, v) for k, v in a.get("playback", {}).items() if k in ("waypoint_ms", "max_joint_deg_s")]
+        nums += [("min_clearance_mm", a["min_clearance_mm"])] if "min_clearance_mm" in a else []
+        for key, v in nums:
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                raise ValueError(f"{key} must be a number")
         skills = {name: load(path) for name, path in a.get("skills", {}).items()}  # fails the config on a bad file
         if any(s.needs_gripper for s in skills.values()) and not a.get("gripper"):
             raise ValueError("a configured skill has gripper segments: gripper is required")
