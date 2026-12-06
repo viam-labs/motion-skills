@@ -47,7 +47,25 @@ def test_parse_pcd_ascii_and_binary():
     binary = (head + "DATA binary\n").encode() + pts.astype("<f4").tobytes()
     assert np.allclose(parse_pcd(ascii_), pts) and np.allclose(parse_pcd(binary), pts)
     rgb = (head.replace("FIELDS x y z", "FIELDS x y z rgb").replace("SIZE 4 4 4", "SIZE 4 4 4 4")
-           .replace("TYPE F F F", "TYPE F F F U").replace("COUNT 1 1 1", "COUNT 1 1 1 1") + "DATA binary\n").encode()
-    rec = np.zeros(2, dtype=[("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("rgb", "<u4")])
+           .replace("TYPE F F F", "TYPE F F F I").replace("COUNT 1 1 1", "COUNT 1 1 1 1") + "DATA binary\n").encode()
+    rec = np.zeros(2, dtype=[("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("rgb", "<i4")])
     rec["x"], rec["y"], rec["z"] = pts.T
     assert np.allclose(parse_pcd(rgb + rec.tobytes()), pts)
+    empty = (head.replace("POINTS 2", "POINTS 0") + "DATA binary\n").encode()
+    assert parse_pcd(empty).shape == (0, 3)
+
+
+def test_parse_pcd_drops_non_finite_rows():
+    head = "FIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nPOINTS 2\nDATA binary\n"
+    pts = np.array([[1, 2, 3], [np.nan, 0, 0]], dtype="<f4")
+    assert np.allclose(parse_pcd(head.encode() + pts.tobytes()), [[1, 2, 3]])
+
+
+def test_parse_pcd_rejects_bad_input():
+    head = "FIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nPOINTS 2\nDATA binary\n"
+    with pytest.raises(GoalError, match="body has 12 bytes; 2 points need 24"):
+        parse_pcd(head.encode() + bytes(12))
+    with pytest.raises(GoalError, match="COUNT > 1"):
+        parse_pcd(head.replace("COUNT 1 1 1", "COUNT 1 1 2").encode() + bytes(24))
+    with pytest.raises(GoalError, match="TYPE"):
+        parse_pcd(head.replace("TYPE F F F", "TYPE F F X").encode() + bytes(24))

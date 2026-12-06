@@ -18,16 +18,24 @@ def parse_pcd(data: bytes) -> np.ndarray:
     fields = dict(line.split(" ", 1) for line in head.decode().splitlines() if " " in line)
     names = fields["FIELDS"].split()
     n = int(fields["POINTS"])
+    if any(c != "1" for c in fields.get("COUNT", "1").split()):
+        raise GoalError("PCD fields with COUNT > 1 aren't supported")
     if fmt.strip() == b"ascii":
         rows = np.atleast_2d(np.loadtxt(body.decode().splitlines(), ndmin=2)) if n else np.zeros((0, len(names)))
-        return rows[:, [names.index(a) for a in "xyz"]].astype(float)
+        pts = rows[:, [names.index(a) for a in "xyz"]].astype(float)
+        return pts[np.isfinite(pts).all(axis=1)]
     if fmt.strip() != b"binary":
         raise GoalError(f"unsupported PCD data format {fmt.strip().decode()!r}")
     kinds = {"F": "f", "U": "u", "I": "i"}
-    dt = np.dtype([(nm, f"<{kinds[t]}{sz}") for nm, sz, t in
-                   zip(names, fields["SIZE"].split(), fields["TYPE"].split())])
+    types = fields["TYPE"].split()
+    if any(t not in kinds for t in types):
+        raise GoalError(f"unsupported PCD TYPE {' '.join(types)!r}")
+    dt = np.dtype([(nm, f"<{kinds[t]}{sz}") for nm, sz, t in zip(names, fields["SIZE"].split(), types)])
+    if len(body) < n * dt.itemsize:
+        raise GoalError(f"PCD body has {len(body)} bytes; {n} points need {n * dt.itemsize}")
     rec = np.frombuffer(body[: n * dt.itemsize], dtype=dt)
-    return np.column_stack([rec["x"], rec["y"], rec["z"]]).astype(float)
+    pts = np.column_stack([rec["x"], rec["y"], rec["z"]]).astype(float)
+    return pts[np.isfinite(pts).all(axis=1)]
 
 
 def centre(points: np.ndarray, front: np.ndarray | None = None, layer_mm: float = FRONT_LAYER_MM) -> np.ndarray:
@@ -46,8 +54,8 @@ def pick(objects: list[tuple[str, np.ndarray]], label: str, near: np.ndarray, wi
     object labelled `label` whose centre is closest to near, within within_mm."""
     found = [(float(np.linalg.norm(c - near)), c) for c in
              (centre(pts, front) for lab, pts in objects if lab == label and len(pts))]
-    if not found or min(found, key=lambda x: x[0])[0] > within_mm:
-        seen = f"; closest {min(found, key=lambda x: x[0])[0]:.0f} mm" if found else ""
+    best = min(found, key=lambda x: x[0]) if found else None
+    if not found or not best[0] <= within_mm:
+        seen = f"; closest {best[0]:.0f} mm" if found else ""
         raise GoalError(f"no {label} within {within_mm:g} mm of {np.round(near, 1).tolist()}{seen}")
-    d, c = min(found, key=lambda x: x[0])
-    return c, d
+    return best[1], best[0]
