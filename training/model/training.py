@@ -54,7 +54,8 @@ def train(tabular: str, out: Path, like_name: str, name: str, recorder: str) -> 
             parts.append(prepare(like, d))
             used.append(d.sequence)
         except ValueError as e:  # FitError, SkillError and numpy/DMP value errors: skip this demonstration
-            skipped.append({"sequence": d.sequence, "reason": f"{type(e).__name__}: {e}" if not isinstance(e, FitError) else str(e)})
+            reason = str(e) if isinstance(e, FitError) else f"{type(e).__name__}: {e}"
+            skipped.append({"sequence": d.sequence, "reason": reason})
     for s in skipped:
         log.warning("skipped %s: %s", s["sequence"], s["reason"])
     if len(parts) < 2:
@@ -79,7 +80,7 @@ def main(argv=None) -> int:
     try:
         report = train(a.tabular_data_file, Path(a.model_output_directory), a.like, a.skill, a.recorder)
     except (FitError, SkillError) as e:
-        print(f"training failed: {e}", file=sys.stderr)
+        log.error("training failed: %s", e)
         return 1
     for s in report["segments"]:
         log.info("%s: %s", s["name"], {k: v for k, v in s.items() if k != "name"})

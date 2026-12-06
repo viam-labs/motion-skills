@@ -2,7 +2,6 @@ import json
 import sys
 
 import numpy as np
-import pytest
 
 from tests.demos import ROOT, goal_row, move, npz, rescale_phase, samples, write_tabular
 
@@ -53,12 +52,12 @@ def test_trains_a_skill_and_writes_only_its_outputs(tmp_path):
     assert set(metrics) == {"fit_error_mm", "spread_mm"}
 
 
-def test_fewer_than_two_good_demonstrations_fails(tmp_path, capsys):
+def test_fewer_than_two_good_demonstrations_fails(tmp_path, caplog):
     ss = samples(npz("drawer"))
     tab = write_tabular(tmp_path / "t.parquet", [("a", ss, {}), ("b", ss, {})])
     code, out = run(tmp_path, tab)
     assert code == 1
-    err = capsys.readouterr().err
+    err = caplog.text
     assert "at least 2 good demonstrations, got 0; skipped: a: no goal in the first reading" in err
     assert "b: no goal" in err
     assert not (out / "skill.json").exists()

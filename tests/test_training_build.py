@@ -27,7 +27,9 @@ def test_package_imports_without_viam(tmp_path):
 
 def test_package_runs_as_a_module(tmp_path):
     pkg = build(tmp_path)
-    tab = write_tabular(tmp_path / "tabular.parquet", [(i, samples(npz("drawer")), goal_row((npz("drawer")["goal_R"], npz("drawer")["goal_p"]))) for i in ("s1", "s2")])
+    rec = npz("drawer")
+    goal = goal_row((rec["goal_R"], rec["goal_p"]))
+    tab = write_tabular(tmp_path / "tabular.parquet", [(i, samples(rec), goal) for i in ("s1", "s2")])
     out = tmp_path / "out"
     subprocess.run([sys.executable, "-m", "model.training", f"--tabular_data_file={tab}",
                     f"--model_output_directory={out}", "--like='drawer_open'", "--skill=d1"],
