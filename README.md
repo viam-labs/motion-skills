@@ -6,11 +6,11 @@ A client names a skill, a goal (a pose, or an object a vision service finds) and
 service rolls the skill out, checks the rollout against the live machine (joint limits, clearance to
 obstacles and the floor) and plays it.
 
-This is milestone 2 of 4:
+This is milestone 3 of 4:
 
 1. **M1:** play skills with pose or visual goals.
-2. **M2 (this repo):** an on-machine recorder and DMP fit.
-3. M3: a training script and an ML model package.
+2. **M2:** an on-machine recorder and DMP fit.
+3. **M3 (this repo):** a training job that averages several demonstrations, delivered as an ML model package.
 4. M4: a real UR arm.
 
 Two skills ship in `skills/`: `drawer_open` (goal frame: a cabinet) and `wipe_patch` (goal frame: a
@@ -118,6 +118,20 @@ It takes two DoCommands. Each returns `{"phase": n}`.
 
 The counter survives a reconfigure. Any other command returns `{"error": "..."}`.
 
+A third DoCommand, `goal` and/or `params`, stores what a demonstration was aimed at, for training:
+
+```json
+{"goal": {"pose": {"x": 35, "y": 0, "z": 390, "o_z": 1}, "frame": "cabinet-center"},
+ "params": {"w_mm": 300, "h_mm": 200}}
+```
+
+Either key may come alone. `goal` is a pose goal in any frame of the machine; the recorder resolves it once to the arm's
+base frame and returns `{"phase": n, ...}` with the stored columns. While set, every reading also has
+`goal_x`, `goal_y`, `goal_z`, `goal_o_x`, `goal_o_y`, `goal_o_z`, `goal_theta` (mm and degrees, base frame)
+and one `param_<name>` per param. `reset` clears them, so send `reset` first, then `goal`/`params`. Mixing them with
+`mark` or `reset` in one command is an error, as is a bad frame or a non-finite number. Like the counter, they
+survive a reconfigure. `fit` ignores these columns and takes its goal from the request.
+
 ## Recording
 
 A recording is a data capture sequence of the recorder's readings at 50 Hz. Two more resources run it:
@@ -201,14 +215,16 @@ The result, for `drawer_rec`:
 
 ```json
 {"ok": true, "skill": "drawer_rec", "path": "/.../skills/drawer_rec.json",
- "segments": [{"name": "reach", "kind": "dmp", "samples": 175, "fit_error_mm": 1.39},
-              {"name": "move_in", "kind": "replay", "samples": 61},
-              {"name": "pull", "kind": "replay", "samples": 118},
-              {"name": "retreat", "kind": "replay", "samples": 65}]}
+ "segments": [{"name": "reach", "kind": "dmp", "samples": [175], "fit_error_mm": [1.39]},
+              {"name": "move_in", "kind": "replay", "samples": [61]},
+              {"name": "pull", "kind": "replay", "samples": [118]},
+              {"name": "retreat", "kind": "replay", "samples": [65]}]}
 ```
 
 `samples` is the number of recorded samples in the phase, after trimming. `fit_error_mm` is for `dmp`
-segments only: the largest distance between the DMP's rollout and the recording.
+segments only: the largest distance between the DMP's rollout and the recording. Both are lists with one entry
+per demonstration, so a `fit` from one sequence has one entry. Segments in the goal frame also report
+`spread_mm` (see below). The saved skill's `demo` field is `{"sequences": [...], "like": "..."}`.
 
 Rules:
 
@@ -274,6 +290,115 @@ the arm can hide low handles from the camera, so look from the reset pose first.
 Vision setup: one `viam:vision:detections-to-segments` segmenter per camera (registry module 1.4.0) over
 a detector, as in `examples/sim-drawers.json`.
 
+## Training from several demonstrations
+
+M3 trains one skill from several recorded sequences in a Viam custom training job. The result is an ML
+model package with the same `skill.json`, which the machine config pulls in. The service does not change.
+
+### Record a set
+
+Each demonstration needs its own goal, so send the recorder `goal` (and `params`) after `reset` and before
+`start_capture`. `record_demo.py` and `record_wipe.py` in the viam-mujoco-sim repo's `examples/dmp` do this with
+`--capture`, and `record_set.py` loops them:
+
+```sh
+uv run examples/dmp/record_set.py drawer <address> <key id> <key> --capture capture --recorder recorder [--n 6]
+uv run examples/dmp/record_set.py wipe <address> <key id> <key> --capture capture --recorder recorder
+```
+
+`drawer` cycles cabinets and drawers with the start pose jittered up to 30 mm per axis. `wipe` records 5 patch
+sizes, 120x120 to 400x200. Each sequence is tagged with the skill name. Training doesn't read tags: the
+dataset is the selection. Find the sequence ids with `list_sequences`, then make a sequence dataset per skill
+(`drawer-demos`, `wipe-demos`) from them, with the CLI or the app.
+
+### Build and upload the script
+
+```sh
+scripts/build_training.sh    # dist/motion-skills-training.tar.gz
+viam training-script upload --path dist/motion-skills-training.tar.gz --org-id <org-id> \
+  --script-name motion-skills-dmp --version 0.1.0 --framework tensorflow --visibility private
+```
+
+The tarball holds `model/training.py`, the bundled `skills/*.json` and only the `motion_skills` modules the
+training path needs (`fit`, `dmp`, `skill`, `kinematics`, `dataset`), none of which import the Viam SDK. The
+script name carries the org id, `<org-id>:motion-skills-dmp`; a private script has no namespace.
+
+The training container (`tf:2.21`) runs Python 3.11 and has no git. The package stays 3.11-compatible
+and installs [viam-training-kit](https://github.com/viam-devrel/viam-training-kit) from a GitHub archive
+tarball, not `git+`. Installing takes about 30 s and the whole job about 4 minutes, mostly provisioning.
+
+### Submit
+
+```sh
+viam train submit custom from-registry --org-id <org-id> --dataset-id <dataset id> \
+  --model-name drawer-open-skill --script-name <org-id>:motion-skills-dmp --version 0.1.0 \
+  --container-id <tf:2.21 container id> --args like=drawer_open,skill=drawer_open_trained
+```
+
+`--container-id` is the id of the `tf:2.21` training container, not its version string. The arguments:
+
+| Argument | Meaning |
+|---|---|
+| `like` | Required. The built-in skill whose layout to follow: `drawer_open` or `wipe_patch`. |
+| `skill` | Required. The trained skill's name, `[A-Za-z0-9_-]{1,64}`. |
+| `recorder` | The recorder's component name, default `recorder`. |
+
+The job reads the readings of the `recorder` component. It skips a sequence, with the reason in
+`report.json`, when the goal or a param is missing, changes mid-sequence or is NaN; when a param is outside
+`like`'s range; or when the phase count doesn't match `like`. It fails with fewer than 2 good
+demonstrations. Each submit creates one new version of the model package.
+
+### What it writes
+
+- `skill.json`: the skill, `demo.sequences` listing the sequences used.
+- `report.json`: the sequences used and skipped (with reasons) and, per segment, `samples` and
+  `fit_error_mm` per demonstration (`dmp` segments), and `spread_mm` for goal-frame segments.
+- `model_metrics.json`: the mean fit error and the spread per segment, shown on the model's page.
+
+`spread_mm` is how far the demonstrations disagree: the largest path distance (max over points, nearest-point,
+so timing differences don't count) of any demonstration's normalised goal-frame path from the average.
+
+To run it locally on a `viam dataset export`, from the extracted tarball: `python -m model.training
+--sequences_file ... --tabular_data_file ... --binary_data_file ... --model_output_directory out
+--like=drawer_open --skill=drawer_open_trained`.
+
+### Deploy the package
+
+Add the package to the machine config as a `packages` entry, with the `add_machine_config_item` tool or by
+editing the JSON, and point a `skills` entry at its file:
+
+```json
+"packages": [{"name": "drawer-open-skill", "package": "<org-id>/drawer-open-skill", "type": "ml_model", "version": "latest"}]
+```
+```json
+"skills": {"drawer_open_trained": "${packages.ml_model.drawer-open-skill}/skill.json"}
+```
+
+The config key names the skill. `skills` lists it with source `config`, so a package skill is a configured
+skill and `fit` can't shadow it.
+
+### What averaging does
+
+- **Each demonstration is prepared as `fit` does:** trimmed, split by phase, resampled to 10 ms and expressed in
+  its own goal frame.
+- **Scaled segments are normalised.** A wipe is scaled back to `like`'s demo patch (200 x 200) before
+  averaging, so patches of different sizes line up. A `keep_speed` segment's duration is rescaled with it.
+- **`dmp` segments:** each demonstration is fitted separately and the weights are averaged, per segment.
+  `start`, `end` and the duration are averaged too, and orientations use a quaternion mean. Averaging the
+  weights is the same as fitting the mean trajectory in time-normalised form.
+- **`replay` segments:** each is stretched to the mean duration and averaged point by point.
+- **Pressed segments** keep `like`'s z and orientation, as in M2.
+
+Limits:
+
+- Time is normalised linearly. There is no dynamic time warping, so demonstrations whose phases speed up
+  and slow down in different places blur.
+- World-frame segments (the drawer's `reach`, the wipe's `approach`) are averaged in world axes. They report
+  fit error but no spread. Demonstrations toward cabinets facing different ways average shapes rotated against
+  each other, so bends can partly cancel. The ends are pinned and the plan is still checked, so the result is
+  safe, only smoother.
+- There is no model of variation between demonstrations (no ProMP): the skill is a mean.
+
 ## Acceptance
 
 On the `viam-labs:mujoco-sim` UR5e cells in the viam-mujoco-sim repo's `examples/dmp`:
@@ -289,9 +414,26 @@ On the `viam-labs:mujoco-sim` UR5e cells in the viam-mujoco-sim repo's `examples
 
 Plans take about 2.5 s on the sim, using vectorised clearance checks.
 
+Trained skills (M3), from the `drawer-open-skill` model (6 demonstrations, all 3 cabinets, starts jittered up
+to 29 mm) and the `wipe-patch-skill` model (5 demonstrations, 120x120 to 400x200), deployed as packages:
+
+| Sweep | Result |
+|---|---|
+| drawer_open_trained, pose goals, 3 cabinets x 3 drawers | 9/9 opened and held |
+| drawer_open_trained, visual goals | 9/9 opened and held |
+| wipe_patch_trained, the same 6 patches | 6/6 safe, 100 % coverage, 0 stops, contact held 6/6 (M1's `wipe_patch`, same session: 6/6); about 3 s faster per case |
+
+Spread, from the reports: drawer `move_in` 2.07 mm, `pull` 2.04 mm, `retreat` 1.19 mm, all under the 5 mm
+target. The `reach` fit error was 1.4 to 5.7 mm per demonstration. The wipe's spread is **10.1 mm, over the
+5 mm target.** It comes from the 120x120 demonstration: the scripted wipe rounds its corners over a fixed 0.1 s,
+which doesn't scale with patch size, so scaling 120 to 200 enlarges the rounding about 1.67x and its
+normalised path cuts the corners (x extent 196.7 mm against about 200). The other four demonstrations are
+1.8 to 4.9 mm from each other. This is real disagreement between demonstrations, which a human demonstrator
+would also produce. It is a known limit, and every behaviour check above passed.
+
 ## Development
 
 ```sh
-uv run pytest -q    # 156 tests, no machine needed
+uv run pytest -q    # 190 tests, no machine needed
 ./run.sh            # the module's entrypoint (uv run src/main.py)
 ```
