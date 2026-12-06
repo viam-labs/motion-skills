@@ -6,6 +6,7 @@ import asyncio
 import time
 
 import numpy as np
+from grpclib import GRPCError, Status
 from viam.proto.component.arm import JointPositions
 
 from .dmp import DT
@@ -17,8 +18,8 @@ POLL_S = 0.05
 
 
 def waypoints_deg(q: np.ndarray, waypoint_ms: float) -> list[list[float]]:
-    """A point every waypoint_ms (from DT-spaced q), the last, repeats dropped."""
-    stride = max(1, round(waypoint_ms / 1000.0 / DT))
+    """A point every waypoint_ms (from DT-spaced q; snaps to multiples of 10 ms), the last, repeats dropped."""
+    stride = max(1, int(waypoint_ms / (DT * 1000) + 0.5))
     idx = list(range(stride, len(q), stride))
     if not idx or idx[-1] != len(q) - 1:
         idx.append(len(q) - 1)
@@ -26,6 +27,11 @@ def waypoints_deg(q: np.ndarray, waypoint_ms: float) -> list[list[float]]:
     for row in np.degrees(q[idx]):
         if not out or np.abs(row - out[-1]).max() > 0.05:
             out.append(row)
+    last = np.degrees(q[-1])
+    if np.abs(last - out[-1]).max() > 0.05:
+        out.append(last)
+    else:
+        out[-1] = last  # a near-duplicate tail must not displace the true final waypoint
     return [row.round(4).tolist() for row in out]
 
 
@@ -44,7 +50,14 @@ async def settle(gripper, timeout_s: float) -> None:
     deadline = time.monotonic() + timeout_s
     last, still = None, 0
     while time.monotonic() < deadline:
-        moving = await gripper.is_moving()
+        try:
+            moving = await gripper.is_moving()
+        except NotImplementedError:
+            moving = False  # the jaw check carries the settle
+        except GRPCError as e:
+            if e.status != Status.UNIMPLEMENTED:
+                raise
+            moving = False
         meta = (await gripper.is_holding_something()).meta
         jaw = meta.get("jaw")
         if jaw is None:
@@ -53,7 +66,7 @@ async def settle(gripper, timeout_s: float) -> None:
         else:
             jaw = float(jaw)
             span = abs(float(meta.get("closed", 0.0)) - float(meta.get("open", 0.0)))
-            tol = SETTLE_FRACTION * span if span > 0 else 1e-4
+            tol = SETTLE_FRACTION * span if span > 0 else 1e-4  # in the meta's jaw units (metres on the sim)
             still = still + 1 if last is not None and abs(jaw - last) <= tol else 0
             last = jaw
             if not moving and still >= SETTLE_POLLS:

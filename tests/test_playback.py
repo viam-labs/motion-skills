@@ -76,6 +76,26 @@ async def test_grab_not_holding_warns():
 
 
 async def test_settle_times_out():
-    jaws = list(np.linspace(0, 0.02, 200))  # never stops moving
+    jaws = [0.0, 0.01] * 20  # oscillates, never settles
     with pytest.raises(PlaybackError, match="g: TimeoutError"):
         await play(Plan([Step("gripper", "g", action="open")]), FakeArm(), FakeGripper(jaws), waypoint_ms=20, settle_timeout_s=0.3)
+
+
+def test_waypoints_end_exactly_on_last_row_when_final_step_is_tiny():
+    deg = np.tile(np.arange(11.0)[:, None], (1, 6))
+    deg[-1] += 0.01  # then a final step well under the 0.05 dedupe tolerance
+    deg = np.vstack([deg, deg[-1] + 0.01])
+    q = np.radians(deg)
+    w = waypoints_deg(q, waypoint_ms=20)
+    assert w[-1] == np.degrees(q[-1]).round(4).tolist()
+    assert np.abs(np.array(w[-1]) - np.array(w[-2])).max() > 0.05
+
+
+async def test_settle_when_is_moving_unimplemented():
+    class NoMoving(FakeGripper):
+        async def is_moving(self):
+            raise NotImplementedError
+
+    grip = NoMoving([0.0199])
+    await play(Plan([Step("gripper", "g", action="open")]), FakeArm(), grip, waypoint_ms=20)
+    assert grip.calls == ["open"]
