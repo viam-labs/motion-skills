@@ -39,6 +39,8 @@ class SequenceReader:
             client.close()
         t0 = start.timestamp()
         # bson gives naive UTC datetimes; readings come back as floats, phase is an int
+        if any("phase" not in d["data"]["readings"] for d in docs):
+            raise FitError("recorder readings have no phase (wrong recorder?)")
         samples = [{**d["data"]["readings"], "phase": int(d["data"]["readings"]["phase"]),
                     "t": d["time_requested"].replace(tzinfo=timezone.utc).timestamp() - t0}
                    for d in docs]

@@ -170,8 +170,9 @@ class Runner:
         if "skills" in command:
             return {name: {**describe(s), "source": self.source[name]} for name, s in self.skills.items()}
         if "export" in command:
-            raw = self.raw.get(command["export"])
-            return raw if raw is not None else {"ok": False, "error": f"no skill {command['export']}"}
+            name = command["export"]
+            raw = self.raw.get(name) if isinstance(name, str) else None
+            return raw if raw is not None else {"ok": False, "error": f"no skill {name}"}
         if "fit" in command:
             return await self._fit(command["fit"])
         if "stop" in command:
@@ -262,6 +263,8 @@ class Runner:
         try:
             if self.reader is None or self.skills_dir is None:
                 raise FitError("fit needs the module data directory and cloud credentials")
+            if not isinstance(req.get("sequence"), str) or not req["sequence"]:
+                raise FitError("fit needs a sequence")
             name, like = req.get("skill"), req.get("like")
             if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
                 raise FitError(f"skill name must match [A-Za-z0-9_-]{{1,64}}, not {name!r}")
@@ -282,7 +285,9 @@ class Runner:
             skill, report = fit_skill(self.raw[like], rec.samples, goal, req.get("params", {}), name, req.get("sequence"))
             self.skills_dir.mkdir(parents=True, exist_ok=True)
             path = self.skills_dir / f"{name}.json"
-            path.write_text(json.dumps(skill, indent=1))
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(skill, indent=1))
+            os.replace(tmp, path)
             self.skills[name], self.raw[name], self.source[name] = from_dict(skill), skill, "fitted"
             return {"ok": True, "skill": name, "path": str(path), "segments": report}
         except (FitError, SkillError) as e:

@@ -495,15 +495,44 @@ async def test_export(tmp_path):
     assert not (await r.do({"export": "nope"}))["ok"]
 
 
-@pytest.mark.parametrize("req,reader", [
-    ({"goal": {"vision": "finder", "camera": "c", "label": "x"}}, "default"),
-    ({"skill": "../x"}, "default"),
-    ({"like": "missing"}, "default"),
-    ({}, None),
+@pytest.mark.parametrize("req,reader,msg", [
+    ({"goal": {"vision": "finder", "camera": "c", "label": "x"}}, "default", "fit takes a pose goal"),
+    ({"skill": "../x"}, "default", "skill name must match"),
+    ({"like": "missing"}, "default", "unknown like"),
+    ({}, None, "module data directory"),
+    ({"sequence": None}, "default", "fit needs a sequence"),
+    ({"sequence": 3}, "default", "fit needs a sequence"),
 ])
-async def test_fit_errors_come_back_as_results(tmp_path, req, reader):
+async def test_fit_errors_come_back_as_results(tmp_path, req, reader, msg):
     out = await fitter(tmp_path, reader).do({"fit": {**FIT, **req}})
-    assert out["ok"] is False and out["error"]
+    assert out["ok"] is False and msg in out["error"]
+
+
+async def test_fit_needs_a_sequence_when_missing(tmp_path):
+    req = {k: v for k, v in FIT.items() if k != "sequence"}
+    assert "fit needs a sequence" in (await fitter(tmp_path).do({"fit": req}))["error"]
+
+
+async def test_fit_needs_recorder(tmp_path):
+    r = runner(skills_dir=tmp_path, reader=FakeReader())
+    assert "fit needs recorder" in (await r.do({"fit": FIT}))["error"]
+
+
+async def test_export_bad_argument_is_a_result(tmp_path):
+    assert (await fitter(tmp_path).do({"export": ["x"]}))["ok"] is False
+
+
+async def test_fitted_file_with_wrong_name_is_skipped(tmp_path):
+    raw = json.loads((ROOT / "skills" / "wipe_patch.json").read_text())
+    (tmp_path / "other.json").write_text(json.dumps({**raw, "name": "something"}))
+    assert "other" not in await fitter(tmp_path).do({"skills": {}})
+
+
+async def test_fitted_file_clashing_with_configured_skill_is_skipped(tmp_path):
+    raw = json.loads((ROOT / "skills" / "wipe_patch.json").read_text())
+    (tmp_path / "wipe_patch.json").write_text(json.dumps(raw))
+    r = fitter(tmp_path)
+    assert (await r.do({"skills": {}}))["wipe_patch"]["source"] == "config"
 
 
 def test_validate_config_recorder():
