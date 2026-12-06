@@ -5,24 +5,13 @@ from pathlib import Path
 import numpy as np
 
 from motion_skills.dmp import rollout
-from motion_skills.fit import fit_skill
+from motion_skills.fit import fit_skill, path_err
 from motion_skills.plan import place
 from motion_skills.skill import from_dict, load
+from tests.demos import samples
 
 ROOT = Path(__file__).resolve().parents[1]
 REF = np.load(ROOT / "tests" / "fixtures" / "reference_paths.npz")
-
-
-def samples(npz):
-    keys = ("x", "y", "z", "o_x", "o_y", "o_z", "theta")
-    return [{"t": float(t), **dict(zip(keys, map(float, p))), "phase": int(ph)}
-            for t, p, ph in zip(npz["t"], npz["pose"], npz["phase"])]
-
-
-def path_err(a, b):
-    """Symmetric nearest-point distance: the end trims change sample counts, so compare paths, not indices."""
-    d = np.linalg.norm(a[:, None] - b[None], axis=2)
-    return float(max(d.min(1).max(), d.min(0).max()))
 
 
 def test_drawer_fit_reproduces_drawer_open():

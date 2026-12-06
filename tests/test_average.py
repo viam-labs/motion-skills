@@ -1,0 +1,107 @@
+import json
+
+import numpy as np
+import pytransform3d.rotations as pr
+
+from tests.demos import ROOT, move, npz, samples
+from motion_skills.dmp import DT, fit_position
+from motion_skills.fit import Demo, combine, fit_demos, fit_skill, ov_mean, prepare, quat_mean, stretch_rows
+from motion_skills.kinematics import matrix_to_ov
+
+DRAWER = json.loads((ROOT / "skills" / "drawer_open.json").read_text())
+
+
+def drawer_demo(seq="a", ss=None):
+    rec = npz("drawer")
+    return Demo(ss if ss is not None else samples(rec), (rec["goal_R"], rec["goal_p"]), {}, seq)
+
+
+def segs(skill):
+    return {s["name"]: s for s in skill["segments"]}
+
+
+def test_quat_mean_aligns_signs():
+    q = pr.quaternion_from_axis_angle([0, 0, 1, 0.3])
+    assert np.allclose(quat_mean([q, -q]), q)
+
+
+def test_ov_mean_of_one_is_itself():
+    ov = [0.0, 0.0, 1.0, 37.5]
+    assert ov_mean([ov]) == ov
+
+
+def test_stretch_rows_lines_up_different_lengths():
+    def line(n):
+        x = np.linspace(0, 100, n)
+        return np.column_stack([x, np.zeros(n), np.zeros(n), np.zeros(n), np.zeros(n), np.ones(n), np.zeros(n)])
+    a, b = stretch_rows(line(50), 75), stretch_rows(line(100), 75)
+    assert np.allclose(a[:, 0], np.linspace(0, 100, 75)) and np.allclose(b[:, 0], np.linspace(0, 100, 75))
+
+
+def test_stretch_rows_same_length_is_a_copy():
+    r = np.arange(14, dtype=float).reshape(2, 7)
+    out = stretch_rows(r, 2)
+    assert np.array_equal(out, r) and out is not r
+
+
+def test_one_demo_is_fit_skill():
+    a, _ = fit_skill(DRAWER, samples(npz("drawer")), drawer_demo().goal, {}, "d", "a")
+    b, _ = fit_demos(DRAWER, [drawer_demo()], "d")
+    assert a == b
+    assert a["demo"] == {"sequences": ["a"], "like": "drawer_open"}
+
+
+def test_identical_demos_give_the_one_demo_skill():
+    one, _ = fit_demos(DRAWER, [drawer_demo()], "d")
+    two, _ = fit_demos(DRAWER, [drawer_demo("a"), drawer_demo("b")], "d")
+    for name, s in segs(one).items():
+        t = segs(two)[name]
+        if "poses" in s:
+            assert np.allclose(s["poses"], t["poses"], atol=1e-6), name
+        if "fit" in s:
+            w1, w2 = s["fit"]["weights"], t["fit"]["weights"]
+            w1, w2 = (w1, w2) if isinstance(w1, list) else (w1["pos"] + w1["rot"], w2["pos"] + w2["rot"])
+            assert np.allclose(w1, w2), name
+
+
+def test_offset_demos_average_to_the_midpoint():
+    rec = npz("drawer")
+    rg = rec["goal_R"]
+    shifted = [{**s, **dict(zip("xyz", np.array([s["x"], s["y"], s["z"]]) + rg @ [10.0, 0, 0]))}
+               for s in samples(rec)]
+    a, _ = fit_demos(DRAWER, [drawer_demo()], "d")
+    m, _ = fit_demos(DRAWER, [drawer_demo("a"), drawer_demo("b", shifted)], "d")
+    for name in ("move_in", "pull", "retreat"):
+        d = np.array(segs(m)[name]["poses"])[:, :3] - np.array(segs(a)[name]["poses"])[:, :3]
+        assert np.allclose(d, [5.0, 0, 0], atol=1e-6), name
+    reach_a, reach_m = segs(a)["reach"]["fit"], segs(m)["reach"]["fit"]
+    assert np.allclose(reach_a["weights"]["pos"], reach_m["weights"]["pos"], atol=1e-6)  # shift-invariant
+    assert np.allclose(np.array(reach_m["start"][:3]) - reach_a["start"][:3], rg @ [5.0, 0, 0], atol=1e-6)
+
+
+def test_same_path_at_two_durations_gives_the_same_weights():
+    t = np.arange(0, 2.0 + 1e-9, DT)
+    p = np.column_stack([np.sin(t) * 100, t * 50, np.zeros_like(t)])
+    slow_t = np.arange(0, 3.0 + 1e-9, DT)
+    slow_p = np.column_stack([np.sin(slow_t / 1.5) * 100, slow_t / 1.5 * 50, np.zeros_like(slow_t)])
+    from motion_skills.dmp import rollout
+    from motion_skills.fit import stretch_rows
+    y1, _ = rollout(fit_position(t, p, [0, 0, 1, 0], 20))
+    y2, _ = rollout(fit_position(slow_t, slow_p, [0, 0, 1, 0], 20))
+    pad = lambda y: np.column_stack([y, np.tile([0.0, 0.0, 1.0, 0.0], (len(y), 1))])  # stretch_rows wants pose rows
+    a = stretch_rows(pad(y1), 200)[:, :3]
+    b = stretch_rows(pad(y2), 200)[:, :3]
+    assert np.linalg.norm(a - b, axis=1).max() < 0.5  # same path in normalised time
+
+
+def test_report_lists_per_demo_errors_and_goal_frame_spread():
+    _, report = fit_demos(DRAWER, [drawer_demo("a"), drawer_demo("b")], "d")
+    r = {e["name"]: e for e in report}
+    assert len(r["reach"]["fit_error_mm"]) == 2 and "spread_mm" not in r["reach"]  # world frame: no spread
+    assert r["pull"]["spread_mm"] < 1e-6  # identical demos
+    assert r["pull"]["samples"] == [r["pull"]["samples"][0]] * 2
+
+
+def test_prepare_then_combine_is_fit_demos():
+    d = drawer_demo()
+    assert combine(DRAWER, [prepare(DRAWER, d)], "d", ["a"]) == fit_demos(DRAWER, [d], "d")

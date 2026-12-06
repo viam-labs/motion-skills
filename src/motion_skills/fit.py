@@ -6,11 +6,12 @@ vector, degrees) in the arm's base frame, and phase (int, stepped by the recorde
 from __future__ import annotations
 
 import copy
+from dataclasses import dataclass, field
 
 import numpy as np
 import pytransform3d.rotations as pr
 
-from .dmp import DT, fit_cartesian, fit_position, rollout
+from .dmp import DT, fit_cartesian, fit_position, path_length, rollout
 from .kinematics import matrix_to_ov, ov_to_matrix
 from .skill import from_dict
 
@@ -119,40 +120,127 @@ def _err_mm(fit: dict, p: np.ndarray) -> float:
     return round(float(np.linalg.norm(yi - p, axis=1).max()), 2)
 
 
-def fit_skill(like: dict, samples: list[dict], goal, params: dict, name: str, sequence: str):
-    """like: the layout skill as its JSON dict. goal: the demonstration goal's (R, p), base frame.
-    Returns (skill dict, per-segment report)."""
+@dataclass
+class Demo:
+    samples: list[dict]
+    goal: tuple  # (R, p) of the goal in the arm's base frame
+    params: dict = field(default_factory=dict)
+    sequence: str = ""
+
+
+@dataclass
+class Part:
+    """One demonstration's contribution to one motion segment."""
+    samples: int
+    rows: np.ndarray | None = None  # replay: goal-frame pose rows (n, 7)
+    fit: dict | None = None  # dmp: this demonstration's fit
+    path: np.ndarray | None = None  # goal-frame dmp: the normalised goal-frame positions, for the spread
+    fit_error_mm: float | None = None
+
+
+def quat_mean(qs) -> np.ndarray:
+    """Normalised mean of unit quaternions (w, x, y, z), each flipped to the first one's hemisphere."""
+    q0 = np.asarray(qs[0], float)
+    a = np.array([q if np.dot(q, q0) >= 0 else -np.asarray(q) for q in map(np.asarray, qs)], float)
+    m = a.mean(axis=0)
+    return m / np.linalg.norm(m)
+
+
+def ov_mean(ovs) -> list[float]:
+    if len(ovs) == 1:
+        return list(ovs[0])
+    q = quat_mean([pr.quaternion_from_matrix(ov_to_matrix(*o)) for o in ovs])
+    return list(matrix_to_ov(pr.matrix_from_quaternion(q)))
+
+
+def stretch_rows(rows_: np.ndarray, n: int) -> np.ndarray:
+    """Pose rows (m, 7) resampled to n rows over the same normalised time: linear position, slerp rotation."""
+    rows_ = np.asarray(rows_, float)
+    m = len(rows_)
+    if m == n:
+        return rows_.copy()
+    src, dst = np.linspace(0, 1, m), np.linspace(0, 1, n)
+    pos = np.column_stack([np.interp(dst, src, rows_[:, k]) for k in range(3)])
+    qs = [pr.quaternion_from_matrix(ov_to_matrix(*r[3:])) for r in rows_]
+    ovs = []
+    for u in dst:
+        i = int(min(max(np.searchsorted(src, u, side="right") - 1, 0), m - 2))
+        w = float(np.clip((u - src[i]) / (src[i + 1] - src[i]), 0.0, 1.0))
+        ovs.append(matrix_to_ov(pr.matrix_from_quaternion(pr.quaternion_slerp(qs[i], qs[i + 1], w, shortest_path=True))))
+    return np.column_stack([pos, np.array(ovs)])
+
+
+def mean_rows(stack: list[np.ndarray]) -> np.ndarray:
+    if len(stack) == 1:
+        return np.asarray(stack[0], float).copy()
+    pos = np.mean([s[:, :3] for s in stack], axis=0)
+    ovs = [ov_mean([s[i, 3:] for s in stack]) for i in range(len(stack[0]))]
+    return np.column_stack([pos, np.array(ovs)])
+
+
+def mean_fit(fits: list[dict]) -> dict:
+    """Average DMP fits of one segment: weights, duration and positions arithmetically, orientations by
+    quaternion mean. Weights average because the forcing term is linear in the path and normalised by
+    duration (see the spec, Pipeline step 4)."""
+    f = copy.deepcopy(fits[0])
+    if len(fits) == 1:
+        return f
+    f["duration_s"] = float(np.mean([x["duration_s"] for x in fits]))
+    if f["type"] == "position":
+        for k in ("weights", "start", "end"):
+            f[k] = np.mean([x[k] for x in fits], axis=0).tolist()
+        f["orientation"] = ov_mean([x["orientation"] for x in fits])
+    else:
+        for k in ("pos", "rot"):
+            f["weights"][k] = np.mean([x["weights"][k] for x in fits], axis=0).tolist()
+        for k in ("start", "end"):
+            f[k] = np.mean([x[k][:3] for x in fits], axis=0).tolist() + ov_mean([x[k][3:] for x in fits])
+    return f
+
+
+def path_err(a: np.ndarray, b: np.ndarray) -> float:
+    """Symmetric nearest-point distance between two paths (mm)."""
+    d = np.linalg.norm(np.asarray(a)[:, None] - np.asarray(b)[None], axis=2)
+    return float(max(d.min(1).max(), d.min(0).max()))
+
+
+def _check_params(like: dict, params: dict) -> None:
     for k, v in params.items():
         if k not in like.get("params", {}):
             raise FitError(f"unknown param {k!r} (the layout has {', '.join(like.get('params', {})) or 'none'})")
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not np.isfinite(v):
             raise FitError(f"param {k!r} must be a finite number, got {v!r}")
+
+
+def _normalise(ls: dict, like: dict, params: dict, pgf: np.ndarray, t: np.ndarray):
+    """Task 4 fills this in. Until then: no scaling."""
+    return pgf, t
+
+
+def prepare(like: dict, demo: Demo) -> dict[str, Part]:
+    """One demonstration -> {segment name: Part}, for every motion segment of like."""
+    _check_params(like, demo.params)
     motion = [s for s in like["segments"] if s["kind"] != "gripper"]
     try:
-        phases = iter(split(samples, len(motion)))
+        phases = iter(split(demo.samples, len(motion)))
     except FitError as e:
         raise FitError(f"{e} ({', '.join(s['name'] for s in motion)})") from None
-    rg, pg = goal
-    segs, report = [], []
-    for ls in like["segments"]:
-        seg = copy.deepcopy(ls)
-        if ls["kind"] == "gripper":
-            segs.append(seg)
-            continue
+    rg, pg = demo.goal
+    parts = {}
+    for ls in motion:
         ph = next(phases)
         try:
             t, p, r = resample(ph)
         except FitError as e:
             raise FitError(f"{ls['name']}: {e}") from None
         press = float((ls.get("contact") or {}).get("press_mm", 0.0))
-        entry = {"name": ls["name"], "kind": ls["kind"], "samples": len(ph)}
+        part = Part(samples=len(ph))
         if ls["kind"] == "replay":
-            if not press:  # a pressed replay keeps like's analytic descent (the spec, Fitting step 6)
-                seg["poses"] = rows(p, r, goal)
+            if not press:  # a pressed replay keeps like's analytic descent
+                part.rows = np.array(rows(p, r, demo.goal))
         elif ls.get("frame", "goal") == "world":
-            # the fit's start and end are the recorded ones; plan pins both ends at play time
-            seg["fit"] = fit_cartesian(t, p, r, int(ls["fit"]["n_weights"]))
-            entry["fit_error_mm"] = _err_mm(seg["fit"], p)  # rollout handles cartesian fits and returns mm
+            part.fit = fit_cartesian(t, p, r, int(ls["fit"]["n_weights"]))
+            part.fit_error_mm = _err_mm(part.fit, p)
         else:
             if ls["fit"]["type"] != "position":
                 raise FitError(f"{ls['name']}: a goal-frame dmp must be a position fit")
@@ -161,12 +249,53 @@ def fit_skill(like: dict, samples: list[dict], goal, params: dict, name: str, se
             if press:  # contact tilts the recorded tool: like's pressed z (incl. press_mm) and orientation hold
                 pgf[:, 2] = ls["fit"]["start"][2]
                 ov = ls["fit"]["orientation"]
-            seg["fit"] = fit_position(t, pgf, ov, int(ls["fit"]["n_weights"]))
-            entry["fit_error_mm"] = _err_mm(seg["fit"], pgf)
+            pgf, t = _normalise(ls, like, demo.params, pgf, t)
+            part.fit = fit_position(t, pgf, ov, int(ls["fit"]["n_weights"]))
+            part.path = pgf
+            part.fit_error_mm = _err_mm(part.fit, pgf)
+        parts[ls["name"]] = part
+    return parts
+
+
+def combine(like: dict, demos: list[dict[str, Part]], name: str, sequences: list[str]):
+    """Average prepared demonstrations into one skill. Returns (skill dict, per-segment report)."""
+    if not demos:
+        raise FitError("no demonstrations")
+    segs, report = [], []
+    for ls in like["segments"]:
+        seg = copy.deepcopy(ls)
+        if ls["kind"] == "gripper":
+            segs.append(seg)
+            continue
+        parts = [d[ls["name"]] for d in demos]
+        entry = {"name": ls["name"], "kind": ls["kind"], "samples": [p.samples for p in parts]}
+        if ls["kind"] == "replay":
+            if parts[0].rows is not None:
+                n = int(round(np.mean([len(p.rows) for p in parts])))
+                stack = [stretch_rows(p.rows, n) for p in parts]
+                avg = mean_rows(stack)
+                seg["poses"] = avg.tolist()
+                entry["spread_mm"] = round(max(float(np.linalg.norm(s[:, :3] - avg[:, :3], axis=1).max())
+                                               for s in stack), 2)
+        else:
+            seg["fit"] = mean_fit([p.fit for p in parts])
+            entry["fit_error_mm"] = [p.fit_error_mm for p in parts]
+            if parts[0].path is not None:
+                y, _ = rollout(seg["fit"])
+                entry["spread_mm"] = round(max(path_err(y, p.path) for p in parts), 2)
         segs.append(seg)
         report.append(entry)
     skill = {"format": like["format"], "name": name, "goal": copy.deepcopy(like.get("goal", {})),
-             "params": {k: {**v, "demo": float(params.get(k, v["demo"]))} for k, v in like.get("params", {}).items()},
-             "segments": segs, "demo": {"sequence": sequence, "like": like["name"]}}
+             "params": copy.deepcopy(like.get("params", {})), "segments": segs,
+             "demo": {"sequences": list(sequences), "like": like["name"]}}
     from_dict(skill)  # raises SkillError when the result isn't a valid skill
     return skill, report
+
+
+def fit_demos(like: dict, demos: list[Demo], name: str):
+    return combine(like, [prepare(like, d) for d in demos], name, [d.sequence for d in demos])
+
+
+def fit_skill(like: dict, samples: list[dict], goal, params: dict, name: str, sequence: str):
+    """M2's one-recording fit: fit_demos with one demonstration."""
+    return fit_demos(like, [Demo(samples, goal, params, sequence)], name)
