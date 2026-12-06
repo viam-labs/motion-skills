@@ -2,7 +2,7 @@ import math
 
 import numpy as np
 
-from tests.demos import goal_row, move, npz, samples, write_tabular
+from tests.demos import goal_row, npz, samples, write_tabular
 from motion_skills.dataset import load
 
 
@@ -29,7 +29,6 @@ def test_reads_each_sequence_as_a_demonstration(tmp_path):
 
 def test_skips_bad_sequences_with_reasons(tmp_path):
     ss = samples(npz("drawer"))
-    changing = [dict(s) for s in ss]
     g = goal_row(goal())
     rows = [("ok", ss, g), ("nogoal", ss, {}), ("nan", ss, {**g, "goal_x": math.nan})]
     path = write_tabular(tmp_path / "t.parquet", rows)
@@ -55,3 +54,22 @@ def test_other_recorder_names(tmp_path):
     path = write_tabular(tmp_path / "t.parquet", [("s1", samples(npz("drawer")), goal_row(goal()))], recorder="rec2")
     assert load(path)[0] == []
     assert len(load(path, recorder="rec2")[0]) == 1
+
+
+def test_malformed_and_late_param_skip_only_that_sequence(tmp_path):
+    ss = samples(npz("drawer"))
+    g = goal_row(goal())
+    path = write_tabular(tmp_path / "t.parquet", [("bad", ss, {**g, "goal_x": None}), ("good", ss, g)])
+    demos, skipped = load(path)
+    assert [d.sequence for d in demos] == ["good"]
+    assert "goal_x is not a number" in skipped[0]["reason"]
+    import json, pyarrow as pa, pyarrow.parquet as pq
+    rows = pq.read_table(path).to_pylist()
+    for r in rows:
+        p = json.loads(r["payload"])
+        if r["sequence_id"] == "good" and p["readings"]["phase"] == 3.0:
+            p["readings"]["param_w_mm"] = 1.0
+            r["payload"] = json.dumps(p)
+    pq.write_table(pa.Table.from_pylist(rows), path)
+    demos, skipped = load(path)
+    assert demos == [] and {s["sequence"] for s in skipped} == {"bad", "good"}

@@ -26,6 +26,13 @@ def _readings(payload) -> dict:
     return dict(p.get("readings", {}))
 
 
+def _num(k, v) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        raise FitError(f"{k} is not a number: {v!r}") from None
+
+
 def load(tabular: str | Path, recorder: str = "recorder") -> tuple[list[Demo], list[dict]]:
     """Returns (demonstrations sorted by sequence id, skipped [{sequence, reason}])."""
     import pyarrow.parquet as pq
@@ -47,19 +54,21 @@ def load(tabular: str | Path, recorder: str = "recorder") -> tuple[list[Demo], l
 def _demo(seq: str, rows: list[tuple[float, dict]]) -> Demo:
     first = rows[0][1]
     if any(k not in first for k in GOAL_KEYS):
-        raise FitError("no goal: record with the recorder's goal command")
-    pkeys = sorted(k for k in first if k.startswith("param_"))
+        raise FitError("no goal in the first reading (goal_x..goal_theta): set it with the recorder's goal DoCommand before recording")
+    pkeys = sorted({k for _, r in rows for k in r if k.startswith("param_")})
     keys = GOAL_KEYS + tuple(pkeys)
-    vals = np.array([[float(r.get(k, np.nan)) for k in keys] for _, r in rows])
+    vals = np.array([[_num(k, r.get(k, np.nan)) for k in keys] for _, r in rows])
     if not np.all(np.isfinite(vals)):
         raise FitError("a goal or param value is missing or NaN")
     if not np.allclose(vals, vals[0], rtol=0, atol=1e-6):
         raise FitError("the goal or params change within the sequence")
     g = vals[0]
+    if np.linalg.norm(g[3:6]) < 1e-9:
+        raise FitError("the goal's orientation vector is zero")
     t0 = rows[0][0]
     samples = []
     for ts, r in rows:
-        pose = [float(r.get(k, np.nan)) for k in POSE + ("phase",)]
+        pose = [_num(k, r.get(k, np.nan)) for k in POSE + ("phase",)]
         if not np.all(np.isfinite(pose)):
             raise FitError("a reading has a missing or NaN pose")
         samples.append({**dict(zip(POSE, pose[:7])), "phase": int(pose[7]), "t": ts - t0})
