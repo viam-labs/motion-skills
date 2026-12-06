@@ -61,8 +61,11 @@ def split(samples: list[dict], n_motion: int) -> list[list[dict]]:
     first, last = still(phases[0]), still(phases[-1])
     i0 = next((i for i, st in enumerate(first) if not st), len(first))
     i1 = len(last) - next((i for i, st in enumerate(reversed(last)) if not st), len(last))
+    for k, st in ((0, first), (len(phases) - 1, last)):
+        if all(st):
+            raise FitError(f"phase {k} has no motion")
+    phases[-1] = phases[-1][: min(i1 + 1, len(phases[-1]))]  # end first: with one phase both are the same list
     phases[0] = phases[0][max(i0 - 1, 0):]  # keep the last still sample: the motion starts from it
-    phases[-1] = phases[-1][: min(i1 + 1, len(phases[-1]))]
     for k, ph in enumerate(phases):
         if len(ph) < 2:
             raise FitError(f"phase {k} has fewer than 2 samples")
@@ -71,7 +74,7 @@ def split(samples: list[dict], n_motion: int) -> list[list[dict]]:
 
 def resample(samples: list[dict]):
     """One phase at DT from 0 s: (t, p (n, 3) mm, [n rotation matrices]). Linear position, slerp rotation.
-    A timestamp not after the previous one is dropped."""
+    A timestamp not after the previous one is dropped. The input must be sorted by t (as `split` returns it)."""
     keep = [samples[0]]
     for s in samples[1:]:
         if s["t"] > keep[-1]["t"]:

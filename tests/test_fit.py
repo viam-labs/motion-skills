@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+import pytransform3d.rotations as pr
 
 from motion_skills.dmp import DT
 from motion_skills.fit import FitError, resample, rows, split, still
@@ -39,10 +40,22 @@ def test_still_needs_both_no_travel_and_no_turn():
 
 def test_split_groups_by_phase_and_trims_only_the_ends():
     phases = split(recording([(10, 20, 5), (3, 20, 3), (5, 20, 10)]), 3)
-    assert len(phases) == 3
-    assert len(phases[1]) == 26  # the middle phase keeps its still samples
-    assert phases[0][0]["x"] > 0 or len(phases[0]) < 35  # leading still trimmed
-    assert len(phases[2]) < 35  # trailing still trimmed
+    assert [len(p) for p in phases] == [31, 26, 30]
+    # one still sample, then the first sample the window sees moving (the still window looks 0.1 s ahead,
+    # so x has not changed yet there)
+    assert still(phases[0])[0] and not still(phases[0])[1]
+
+
+def test_split_one_phase_trims_both_ends():
+    phases = split(recording([(10, 20, 10)]), 1)
+    assert [len(p) for p in phases] == [31]  # one still sample, the 20 moving, 10 trailing
+
+
+def test_split_rejects_a_first_or_last_phase_that_never_moves():
+    with pytest.raises(FitError, match="phase 1 has no motion"):
+        split(recording([(0, 20, 0), (20, 0, 0)]), 2)
+    with pytest.raises(FitError, match="phase 0 has no motion"):
+        split(recording([(20, 0, 0), (0, 20, 0)]), 2)
 
 
 def test_split_count_mismatch_names_both_counts():
@@ -62,3 +75,20 @@ def test_resample_is_uniform_and_keeps_the_duration():
     assert np.allclose(np.diff(t), DT) and np.isclose(t[-1], 0.1, atol=DT)
     assert np.allclose(p[:, 0], t * 100.0, atol=1e-6)
     assert len(r) == len(t)
+
+
+def angle_between(a, b):
+    return np.degrees(pr.axis_angle_from_matrix(a.T @ b)[3])
+
+
+def test_resample_rotation_follows_the_timestamps():
+    rec = [sample(t, 0.0, 0, theta=900.0 * t) for t in (0, 0.03, 0.05, 0.1)]
+    t, p, r = resample(rec)
+    for k in range(len(t)):
+        assert abs(angle_between(r[0], r[k]) - 9.0 * k) < 1e-6
+
+
+def test_resample_slerps_the_short_way_across_the_theta_wrap():
+    rec = [sample(0.0, 0.0, 0, theta=170.0), sample(2 * DT, 0.0, 0, theta=-170.0)]
+    t, p, r = resample(rec)
+    assert abs(angle_between(r[0], r[len(r) // 2]) - 10.0) < 1e-6
