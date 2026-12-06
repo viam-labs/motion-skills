@@ -247,6 +247,27 @@ async def test_close_cancels_a_run_and_stops_the_arm():
     assert "stopped" in out["error"] and ("stop",) in r.arm.calls
 
 
+async def test_close_survives_a_failing_stop():
+    r = runner()
+    slow = asyncio.Event()
+
+    async def blocked(*a, **k):
+        await slow.wait()
+
+    async def bad_stop(**kw):
+        raise RuntimeError("arm gone")
+
+    r.arm.move_through_joint_positions = blocked
+    first = asyncio.create_task(r.do({"run": {"skill": "wipe_patch", "goal": GOAL, "params": {}}}))
+    await asyncio.sleep(0.5)
+    r.arm.stop = bad_stop
+    res = svc_mod.DmpSkills("skills")
+    res.runner = r
+    await res.close()
+    out = await first
+    assert "stopped" in out["error"]
+
+
 async def test_ordinary_errors_come_back_as_results():
     class Boom(FakeState):
         async def goal_pose(self, goal):
@@ -271,7 +292,8 @@ async def test_request_shape_validated():
 
 def test_validate_config_types():
     for extra, msg in (({"skills": []}, "skills must be"), ({"playback": 3}, "playback must be"),
-                       ({"min_clearance_mm": "x"}, "min_clearance_mm must be a number")):
+                       ({"min_clearance_mm": "x"}, "min_clearance_mm must be a number"),
+                       ({"vision": "finder"}, "vision must be a list of strings")):
         with pytest.raises(ValueError, match=msg):
             svc_mod.DmpSkills.validate_config(_cfg(**extra))
     with pytest.raises(ValueError, match="tool.length_mm must be a number"):

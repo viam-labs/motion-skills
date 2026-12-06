@@ -149,9 +149,9 @@ class Runner:
         if "plan" in command:
             return await self._go(command["plan"], move=False)
         if "run" in command:
-            LOGGER.info("run start")
             if self.running:
                 return {"ok": False, "error": "a run is in progress"}
+            LOGGER.info("run start")
             self.run_task = asyncio.ensure_future(self._go(command["run"], move=True))
             try:
                 out = await asyncio.shield(self.run_task)
@@ -222,12 +222,18 @@ class Runner:
         try:
             played = await play(p, self.arm, self.gripper, float(self.config.get("playback", {}).get("waypoint_ms", 20)))
         except asyncio.CancelledError:
-            await self.arm.stop()
+            await self._safe_stop()
             raise
         except PlaybackError as e:  # any failure mid-run stops the arm; the gripper stays as it is
-            await self.arm.stop()
+            await self._safe_stop()
             return {**out, "ok": False, "error": str(e), "segments": e.segments}
         return {**out, **played}
+
+    async def _safe_stop(self) -> None:
+        try:
+            await self.arm.stop()
+        except Exception as e:
+            LOGGER.warning("arm stop failed: %s", e)
 
 
 class DmpSkills(Generic, EasyResource):
@@ -243,7 +249,10 @@ class DmpSkills(Generic, EasyResource):
         runner = getattr(self, "runner", None)
         if runner is not None and runner.running:
             runner.cancel()
-            await runner.arm.stop()
+            try:
+                await runner.arm.stop()
+            except Exception as e:  # close must not raise, or reconfigure loses the resource
+                LOGGER.warning("close: arm stop failed: %s", e)
 
     @classmethod
     def validate_config(cls, config: ComponentConfig) -> tuple[Sequence[str], Sequence[str]]:
@@ -253,6 +262,10 @@ class DmpSkills(Generic, EasyResource):
         for key in ("skills", "tool", "playback"):
             if not isinstance(a.get(key, {}), dict):
                 raise ValueError(f"{key} must be an object")
+        for key in ("vision", "obstacles"):
+            v = a.get(key, [])
+            if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+                raise ValueError(f"{key} must be a list of strings")
         if "tool" not in a or not {"length_mm", "radius_mm"} <= set(a["tool"]):
             raise ValueError("tool needs length_mm and radius_mm")
         nums = [("tool." + k, a["tool"][k]) for k in ("length_mm", "radius_mm")]
