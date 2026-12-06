@@ -288,6 +288,8 @@ class Scene:
     gripper_length_mm: float = 175.0
     gripper_radius_mm: float = 50.0
     skip_links: tuple[str, ...] = ("base_link",)  # the base sits on the floor by design
+    # the tool's capsules (a, b, radius mm) in the flange frame; when set they replace the single gripper capsule
+    tool_capsules: list[tuple[np.ndarray, np.ndarray, float]] = field(default_factory=list)
 
     def clearances(self, chain: Chain, q: np.ndarray, skip: tuple[str, ...] = ()) -> dict[str, float]:
         """Smallest surface clearance (mm) from each obstacle not in `skip`, over every link and
@@ -303,8 +305,10 @@ class Scene:
             c = link.capsule
             caps.append((p + r @ c.a, p + r @ c.b, c.r))
         r_ee, p_ee = frames[-1]
-        tip = p_ee + r_ee[:, 2] * self.gripper_length_mm
-        caps.append((p_ee, tip, self.gripper_radius_mm))
+        if self.tool_capsules:
+            caps += [(p_ee + r_ee @ a, p_ee + r_ee @ b, rad) for a, b, rad in self.tool_capsules]
+        else:
+            caps.append((p_ee, p_ee + r_ee[:, 2] * self.gripper_length_mm, self.gripper_radius_mm))
 
         def skipped(name: str) -> bool:
             return name in skip or name.split("/")[0] in skip

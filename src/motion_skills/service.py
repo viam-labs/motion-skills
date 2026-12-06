@@ -8,6 +8,7 @@ from typing import Any, ClassVar, Mapping, Sequence
 
 import numpy as np
 from viam.components.arm import Arm
+from viam.components.gripper import Gripper
 from viam.logging import getLogger
 from viam.proto.app.robot import ComponentConfig
 from viam.proto.common import KinematicsFileFormat, Pose, PoseInFrame, ResourceName
@@ -23,6 +24,7 @@ from .kinematics import Box, CapsuleObstacle, Chain, Scene, ov_to_matrix
 from .plan import Limits, plan
 from .playback import PlaybackError, play
 from .skill import SkillError, describe, load, resolve_params
+from .tool import capsules_from_geometries
 
 LOGGER = getLogger(__name__)
 MODULE = None  # set by main.py: the running Module, for its parent connection
@@ -110,6 +112,13 @@ class MachineState:
             boxes.append(Box("floor", np.array([-big, -big, floor_z_mm - 100.0]), np.array([big, big, floor_z_mm]),
                              rb.T, -rb.T @ pb))
         return Scene(boxes, capsules=caps)
+
+    async def tool_capsules(self, gripper_name: str):
+        """The gripper's geometries as capsules in the flange frame (the arm's own frame)."""
+        caps = capsules_from_geometries(await Gripper.from_robot(self.parent, gripper_name).get_geometries())
+        t = await self.parent.transform_pose(PoseInFrame(reference_frame=gripper_name, pose=Pose(o_z=1)), self.arm_name)
+        r, p = _pose_rp(t.pose)
+        return [(r @ a + p, r @ b + p, rad) for a, b, rad in caps]
 
     async def vision_objects(self, vision: str, camera: str):
         svc = VisionClient.from_robot(self.parent, vision)
@@ -206,8 +215,16 @@ class Runner:
             goal, owner, found = await self._goal(req.get("goal", {}))
             chain, q0 = await self.state.chain(), await self.state.joints()
             scene = await self.state.obstacles(self.config.get("obstacles", []), self.config.get("floor_z_mm", 0))
-            tool = self.config["tool"]
-            scene.gripper_length_mm, scene.gripper_radius_mm = float(tool["length_mm"]), float(tool["radius_mm"])
+            if "tool" in self.config:
+                tool = self.config["tool"]
+                scene.gripper_length_mm, scene.gripper_radius_mm = float(tool["length_mm"]), float(tool["radius_mm"])
+                tool_note = "config capsule"
+            else:
+                caps = await self.state.tool_capsules(self.config["gripper"]) if self.config.get("gripper") else []
+                if not caps:
+                    raise SkillError("no tool shape: the gripper serves no geometries; set tool {length_mm, radius_mm}")
+                scene.tool_capsules = caps
+                tool_note = f"gripper geometries ({len(caps)} capsules)"
             scene.skip_links = tuple(self.config.get("skip_links", ("base_link", "shoulder_link")))
             p = await asyncio.to_thread(plan, chain, q0, skill, params, goal, scene, owner, self.limits())
         except goal_mod.GoalError as e:
@@ -216,7 +233,7 @@ class Runner:
             return {"ok": False, "error": str(e)}
         except Exception as e:  # ordinary errors come back as results; CancelledError isn't one
             return {"ok": False, "error": f"{type(e).__name__}: {e}"}
-        out = {**p.summary(), "goal": found}
+        out = {**p.summary(), "goal": found, "tool": tool_note}
         if not move or not p.ok:
             return out
         try:
@@ -266,9 +283,9 @@ class DmpSkills(Generic, EasyResource):
             v = a.get(key, [])
             if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
                 raise ValueError(f"{key} must be a list of strings")
-        if "tool" not in a or not {"length_mm", "radius_mm"} <= set(a["tool"]):
+        if "tool" in a and not {"length_mm", "radius_mm"} <= set(a["tool"]):
             raise ValueError("tool needs length_mm and radius_mm")
-        nums = [("tool." + k, a["tool"][k]) for k in ("length_mm", "radius_mm")]
+        nums = [("tool." + k, v) for k, v in a.get("tool", {}).items() if k in ("length_mm", "radius_mm")]
         nums += [("playback." + k, v) for k, v in a.get("playback", {}).items() if k in ("waypoint_ms", "max_joint_deg_s")]
         nums += [("min_clearance_mm", a["min_clearance_mm"])] if "min_clearance_mm" in a else []
         for key, v in nums:

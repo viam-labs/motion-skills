@@ -61,3 +61,14 @@ def test_capsule_clearance_value_along_tool_axis():
         skip_links=tuple(link.name for link in chain.links),
     )
     assert np.isclose(scene.clearances(chain, HOME)["cab/bar"], 40.0 - 20.0 - 7.5, atol=1e-6)
+
+
+def test_tool_capsules_replace_the_single_gripper_capsule():
+    chain = Chain(UR5E)
+    r, p = chain.fk(HOME)
+    beside = Box("cab/side", np.array([30.0, -50, 0]), np.array([130.0, 50, 100]), r, p)  # 30 mm off the z axis
+    skip = tuple(link.name for link in chain.links)
+    fat = Scene([beside], skip_links=skip)  # default 50 mm radius capsule
+    assert fat.clearances(chain, HOME)["cab/side"] < 0
+    thin = Scene([beside], skip_links=skip, tool_capsules=[(np.zeros(3), np.array([0, 0, 100.0]), 5.0)])
+    assert np.isclose(thin.clearances(chain, HOME)["cab/side"], 25.0, atol=1e-6)

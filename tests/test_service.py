@@ -18,8 +18,8 @@ REF = np.load(ROOT / "tests" / "fixtures" / "reference_paths.npz")
 class FakeState:
     """What service.MachineState provides, in the base frame."""
 
-    def __init__(self, scene=None, objects=()):
-        self.scene, self.objects = scene or Scene([]), list(objects)
+    def __init__(self, scene=None, objects=(), tool=()):
+        self.scene, self.objects, self.tool = scene or Scene([]), list(objects), list(tool)
 
     async def chain(self):
         return Chain(UR5E)
@@ -42,16 +42,21 @@ class FakeState:
     async def vision_objects(self, vision, camera):
         return self.objects
 
+    async def tool_capsules(self, gripper_name):
+        return self.tool
+
 
 from tests.test_playback import FakeArm, FakeGripper  # noqa: E402
 
 
-def runner(state=None, gripper=None):
+def runner(state=None, gripper=None, gripper_name=None, **config):
+    cfg = {"min_clearance_mm": 10, "tool": {"length_mm": 20, "radius_mm": 50},
+           "playback": {"waypoint_ms": 20, "max_joint_deg_s": 60}, "vision": ["finder"], "gripper": gripper_name, **config}
+    cfg = {k: v for k, v in cfg.items() if v is not None}
     return Runner(
         skills={"wipe_patch": str(ROOT / "skills" / "wipe_patch.json")},
         state=state or FakeState(), arm=FakeArm(), gripper=gripper or FakeGripper([0.02]),
-        config={"min_clearance_mm": 10, "tool": {"length_mm": 20, "radius_mm": 50},
-                "playback": {"waypoint_ms": 20, "max_joint_deg_s": 60}, "vision": ["finder"]},
+        config=cfg,
     )
 
 
@@ -136,7 +141,7 @@ async def test_visual_goal_bad_front_rejected():
 
 from types import SimpleNamespace
 
-from viam.proto.common import Geometry, GeometriesInFrame, Mesh, PoseInFrame, Pose, RectangularPrism, Vector3
+from viam.proto.common import Geometry, GeometriesInFrame, Mesh, PoseInFrame, Pose, RectangularPrism, Sphere, Vector3
 
 from motion_skills import service as svc_mod
 from motion_skills.skill import SkillError
@@ -298,3 +303,53 @@ def test_validate_config_types():
             svc_mod.DmpSkills.validate_config(_cfg(**extra))
     with pytest.raises(ValueError, match="tool.length_mm must be a number"):
         svc_mod.DmpSkills.validate_config(_cfg(tool={"length_mm": "a", "radius_mm": 1}))
+
+
+# --- the tool's shape
+
+TOOL_CAP = (np.zeros(3), np.array([0, 0, 100.0]), 5.0)
+
+
+async def test_config_tool_is_a_single_capsule():
+    state = FakeState(tool=[TOOL_CAP])
+    out = await runner(state).do({"plan": {"skill": "wipe_patch", "goal": GOAL, "params": {}}})
+    assert out["ok"], out
+    assert out["tool"] == "config capsule" and state.scene.tool_capsules == []
+
+
+async def test_gripper_geometries_become_the_tool_shape():
+    state = FakeState(tool=[TOOL_CAP, TOOL_CAP])
+    out = await runner(state, tool=None, gripper_name="grip").do(
+        {"plan": {"skill": "wipe_patch", "goal": GOAL, "params": {}}})
+    assert out["ok"], out
+    assert out["tool"] == "gripper geometries (2 capsules)" and state.scene.tool_capsules == [TOOL_CAP, TOOL_CAP]
+
+
+async def test_no_tool_shape_is_an_error():
+    for name in ("grip", None):
+        out = await runner(FakeState(), tool=None, gripper_name=name).do(
+            {"plan": {"skill": "wipe_patch", "goal": GOAL, "params": {}}})
+        assert not out["ok"] and "no tool shape" in out["error"] and "set tool" in out["error"]
+
+
+async def test_machine_state_tool_capsules_move_into_the_flange_frame(monkeypatch):
+    sphere = Geometry(center=Pose(z=-150, o_z=1), sphere=Sphere(radius_mm=5))
+
+    class FakeGripper_:
+        async def get_geometries(self):
+            return [sphere]
+
+    st = state_with(monkeypatch, [])
+    monkeypatch.setattr(svc_mod.Gripper, "from_robot", staticmethod(lambda robot, name: FakeGripper_()))
+    [(a, b, r)] = await st.tool_capsules("grip")
+    assert np.allclose(a, [100, 0, -150]) and np.allclose(b, a) and r == 5  # fake parent shifts x by 100
+
+
+def test_validate_config_tool_is_optional_but_checked():
+    from viam.proto.app.robot import ComponentConfig
+    from viam.utils import dict_to_struct
+
+    ok = ComponentConfig(name="s", attributes=dict_to_struct({"arm": "arm"}))
+    svc_mod.DmpSkills.validate_config(ok)
+    with pytest.raises(ValueError, match="tool needs length_mm and radius_mm"):
+        svc_mod.DmpSkills.validate_config(_cfg(tool={"length_mm": 1}))
