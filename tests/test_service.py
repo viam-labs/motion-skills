@@ -368,3 +368,33 @@ async def test_visual_goal_inset_is_passed_through():
             "near": {"x": p[0], "y": p[1], "z": p[2]}, "within_mm": 50, "front": "+x", "inset_mm": 8}
     out = await runner(state).do({"plan": {"skill": "wipe_patch", "params": {}, "goal": goal}})
     assert abs(out["goal"]["distance_mm"]) < 1e-6 and np.isclose(out["goal"]["pose"]["x"], p[0], atol=0.1)
+
+
+# --- find
+
+VISION = {"vision": "finder", "camera": "cam", "label": "handle", "frame": "table", "near": {}, "within_mm": 50}
+
+
+async def test_find_reports_the_centre_in_the_goal_frame_and_never_moves():
+    p0 = np.array([500.0, 0, 300])
+    rz90 = np.array([[0.0, -1, 0], [1, 0, 0], [0, 0, 1]])
+    state = FakeState(objects=[("handle", np.array([p0 + [5.0, 0, 0]]))])
+
+    async def goal_pose(goal):  # the table frame: rotated 90 degrees about z, origin p0 in the base frame
+        return (rz90, p0), goal.get("frame")
+
+    state.goal_pose = goal_pose
+    r = runner(state)
+    out = await r.do({"find": {"goal": VISION}})
+    assert out["ok"], out
+    assert out["goal"]["source"] == "vision" and np.isclose(out["goal"]["distance_mm"], 5.0)
+    assert np.allclose([out["goal"]["pose"][k] for k in "xyz"], p0 + [5, 0, 0])  # base frame
+    assert np.allclose([out["in_frame"][k] for k in "xyz"], [0, -5, 0])  # R.T @ (centre - p)
+    assert r.arm.calls == [] and r.gripper.calls == []
+
+
+async def test_find_errors_come_back_as_results():
+    out = await runner(FakeState(objects=[])).do({"find": {"goal": VISION}})
+    assert not out["ok"] and out["failed"][0]["check"] == "goal" and out["failed"][0]["detail"] == out["error"]
+    out = await runner().do({"find": {"goal": GOAL}})
+    assert not out["ok"] and out["error"] == "find needs a vision goal"

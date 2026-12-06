@@ -157,6 +157,8 @@ class Runner:
             return {"ok": True}
         if "plan" in command:
             return await self._go(command["plan"], move=False)
+        if "find" in command:
+            return await self._find(command["find"])
         if "run" in command:
             if self.running:
                 return {"ok": False, "error": "a run is in progress"}
@@ -204,6 +206,23 @@ class Runner:
                                       float(goal.get("inset_mm", 0)))
         found = {"source": "vision", "pose": dict(zip("xyz", (round(float(v), 1) for v in centre))), "distance_mm": round(float(dist), 1)}
         return (rot, centre), await self.state.owner(frame, obstacles), found
+
+    async def _find(self, req: Mapping[str, Any]) -> dict:
+        """Where a visual goal finds its object, without planning or moving."""
+        try:
+            goal = req.get("goal", {})
+            if "vision" not in goal:
+                raise SkillError("find needs a vision goal")
+            (_, centre), _, found = await self._goal(goal)
+            (r, p), _ = await self.state.goal_pose({"pose": {"x": 0, "y": 0, "z": 0, "o_z": 1}, "frame": goal.get("frame", "world")})
+            local = r.T @ (centre - p)
+            return {"ok": True, "goal": found, "in_frame": dict(zip("xyz", (round(float(v), 1) for v in local)))}
+        except goal_mod.GoalError as e:
+            return {"ok": False, "failed": [{"check": "goal", "segment": None, "t_s": 0, "detail": str(e)}], "error": str(e)}
+        except SkillError as e:
+            return {"ok": False, "error": str(e)}
+        except Exception as e:
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
     async def _go(self, req: Mapping[str, Any], move: bool) -> dict:
         try:
