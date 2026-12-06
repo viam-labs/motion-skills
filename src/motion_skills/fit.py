@@ -154,9 +154,10 @@ def fit_skill(like: dict, samples: list[dict], goal, params: dict, name: str, se
             if ls["fit"]["type"] != "position":
                 raise FitError(f"{ls['name']}: a goal-frame dmp must be a position fit")
             pgf = (p - pg) @ rg  # rg.T @ (p - pg), row-wise
-            if press:
-                pgf[:, 2] = ls["fit"]["start"][2]  # like's pressed z already includes press_mm: don't add it again
             ov = matrix_to_ov(rg.T @ r[len(r) // 2])
+            if press:  # contact tilts the recorded tool: like's pressed z (incl. press_mm) and orientation hold
+                pgf[:, 2] = ls["fit"]["start"][2]
+                ov = ls["fit"]["orientation"]
             seg["fit"] = fit_position(t, pgf, ov, int(ls["fit"]["n_weights"]))
             entry["fit_error_mm"] = _err_mm(seg["fit"], pgf)
         segs.append(seg)

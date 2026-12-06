@@ -73,3 +73,14 @@ def test_wipe_fit_reproduces_wipe_patch_and_follows_the_recording():
     ya = {x.name: x for x in place(from_dict(skill), params, goal, start) if x.kind == "arm"}["approach"].p
     ra = {x.name: x for x in place(load(ROOT / "skills" / "wipe_patch.json"), params, goal, start) if x.kind == "arm"}["approach"].p
     assert path_err(ya, ra) < 1.0  # through place: the world-frame rollout's start and end are pinned, as at play time
+
+
+def test_pressed_wipe_keeps_likes_orientation():
+    # contact tilts the recorded tool; a pressed segment takes its orientation from like, as it does z
+    rec = np.load(ROOT / "tests" / "fixtures" / "recorded_wipe.npz")
+    like = json.loads((ROOT / "skills" / "wipe_patch.json").read_text())
+    tilted = [{**s, "theta": s["theta"] + 30} if s["phase"] == 2 else s for s in samples(rec)]
+    skill, _ = fit_skill(like, tilted, (np.eye(3), REF["wipe/goal_p"]), {"w_mm": 200, "h_mm": 200}, "w", "seq")
+    got = {s["name"]: s for s in skill["segments"]}["wipe"]["fit"]["orientation"]
+    ref = {s["name"]: s for s in like["segments"]}["wipe"]["fit"]["orientation"]
+    assert got == ref
