@@ -3,7 +3,7 @@ from pathlib import Path
 
 import numpy as np
 
-from motion_skills.kinematics import Box, CapsuleObstacle, Chain, Scene, segment_distance
+from motion_skills.kinematics import Box, CapsuleObstacle, Chain, Scene, rot_y, rot_z, segment_distance
 
 UR5E = json.loads((Path(__file__).parent / "fixtures" / "ur5e_kinematics.json").read_text())
 HOME = np.radians([-90.0, -90.0, 90.0, -90.0, -90.0, 0.0])
@@ -72,3 +72,51 @@ def test_tool_capsules_replace_the_single_gripper_capsule():
     assert fat.clearances(chain, HOME)["cab/side"] < 0
     thin = Scene([beside], skip_links=skip, tool_capsules=[(np.zeros(3), np.array([0, 0, 100.0]), 5.0)])
     assert np.isclose(thin.clearances(chain, HOME)["cab/side"], 25.0, atol=1e-6)
+
+
+def _ref_box_distance(a, b, box, samples=24):
+    best = np.inf
+    for t in np.linspace(0.0, 1.0, samples):
+        x = box.r.T @ (a + t * (b - a) - box.p)
+        best = min(best, float(np.linalg.norm(np.maximum(np.maximum(box.lo - x, 0.0), x - box.hi))))
+    return best
+
+
+def _ref_clearances(scene, chain, q, skip=()):
+    """The per-pair loop implementation that Scene.clearances replaced."""
+    from motion_skills.kinematics import axis_angle
+    frames = chain.frames(q)
+    caps, starts = [], [(np.eye(3), np.zeros(3))]
+    for i, (r, p) in enumerate(frames[:-1]):
+        starts.append((r @ axis_angle(chain.joints[i].axis, q[i]), p))
+    for (r, p), link in zip(starts, chain.links):
+        if link.capsule is not None and link.name not in scene.skip_links:
+            caps.append((p + r @ link.capsule.a, p + r @ link.capsule.b, link.capsule.r))
+    r_ee, p_ee = frames[-1]
+    caps += [(p_ee + r_ee @ a, p_ee + r_ee @ b, rad) for a, b, rad in scene.tool_capsules]
+    out = {}
+    for box in scene.boxes:
+        if box.name not in skip:
+            out[box.name] = min(_ref_box_distance(a, b, box) - rad for a, b, rad in caps)
+    for cap in scene.capsules:
+        if cap.name not in skip:
+            out[cap.name] = min(segment_distance(a, b, cap.a, cap.b) - rad - cap.r for a, b, rad in caps)
+    return out
+
+
+def test_vectorised_clearances_match_the_loop_reference_on_random_scenes():
+    rng = np.random.default_rng(7)
+    chain = Chain(json.loads((Path(__file__).parent / "fixtures" / "ur5e_kinematics.json").read_text()))
+    for _ in range(4):
+        boxes = [Box(f"c/b{k}", -rng.uniform(5, 100, 3), rng.uniform(5, 100, 3),
+                     rot_z(rng.uniform(-3, 3)) @ rot_y(rng.uniform(-1, 1)), rng.uniform(-500, 700, 3)) for k in range(12)]
+        caps = [CapsuleObstacle(f"c/p{k}", rng.uniform(-500, 700, 3), rng.uniform(-500, 700, 3), 10.0) for k in range(6)]
+        caps.append(CapsuleObstacle("c/point", np.array([400.0, 0, 300]), np.array([400.0, 0, 300]), 5.0))
+        tool = [(rng.uniform(-30, 30, 3), rng.uniform(-30, 30, 3) + [0, 0, 100], 15.0) for _ in range(5)]
+        tool.append((np.array([0, 0, 50.0]),) * 2 + (8.0,))  # a sphere
+        scene = Scene(boxes, caps, tool_capsules=tool)
+        for _ in range(15):
+            q = rng.uniform(-np.pi, np.pi, 6)
+            got, want = scene.clearances(chain, q), _ref_clearances(scene, chain, q)
+            assert list(got) == list(want)
+            assert np.allclose(list(got.values()), list(want.values()), atol=1e-6, rtol=0)

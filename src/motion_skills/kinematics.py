@@ -235,14 +235,15 @@ class Box:
     p: np.ndarray = field(default_factory=lambda: np.zeros(3))
 
 
-def _segment_box_distance(a: np.ndarray, b: np.ndarray, box: Box, samples: int = 24) -> float:
-    """Approximate distance from segment ab to a box (0 when inside)."""
-    best = np.inf
-    for t in np.linspace(0.0, 1.0, samples):
-        x = box.r.T @ (a + t * (b - a) - box.p)
-        d = np.maximum(np.maximum(box.lo - x, 0.0), x - box.hi)
-        best = min(best, float(np.linalg.norm(d)))
-    return best
+def _segment_box_distances(a: np.ndarray, b: np.ndarray, boxes: list[Box], samples: int = 24) -> np.ndarray:
+    """Approximate distance (0 when inside) from each segment a[i]b[i] to each box: shape (boxes, segments)."""
+    t = np.linspace(0.0, 1.0, samples)[None, :, None]
+    pts = (a[:, None] + t * (b - a)[:, None]).reshape(-1, 3)  # (segments * samples, 3)
+    r, p = np.stack([bx.r for bx in boxes]), np.stack([bx.p for bx in boxes])
+    lo, hi = np.stack([bx.lo for bx in boxes])[:, None], np.stack([bx.hi for bx in boxes])[:, None]
+    x = np.einsum("sj,mjk->msk", pts, r) - np.einsum("mj,mjk->mk", p, r)[:, None]  # box.r.T @ (pt - box.p)
+    d = np.maximum(np.maximum(lo - x, 0.0), x - hi)
+    return np.linalg.norm(d, axis=2).reshape(len(boxes), len(a), samples).min(axis=2)
 
 
 def segment_distance(p1: np.ndarray, q1: np.ndarray, p2: np.ndarray, q2: np.ndarray) -> float:
@@ -267,6 +268,26 @@ def segment_distance(p1: np.ndarray, q1: np.ndarray, p2: np.ndarray, q2: np.ndar
             elif t > 1.0:
                 t, s = 1.0, float(np.clip((b - c) / a, 0.0, 1.0))
     return float(np.linalg.norm((p1 + d1 * s) - (p2 + d2 * t)))
+
+
+def _segment_distances(p1: np.ndarray, q1: np.ndarray, p2: np.ndarray, q2: np.ndarray) -> np.ndarray:
+    """segment_distance over broadcast arrays of segments (last axis 3), branch for branch."""
+    d1, d2, r = q1 - p1, q2 - p2, p1 - p2
+    a, e, f, c, b = (d1 * d1).sum(-1), (d2 * d2).sum(-1), (d2 * r).sum(-1), (d1 * r).sum(-1), (d1 * d2).sum(-1)
+    da, de = a <= 1e-12, e <= 1e-12
+    with np.errstate(all="ignore"):
+        denom = a * e - b * b
+        s = np.where(denom > 1e-12, np.clip((b * f - c * e) / denom, 0.0, 1.0), 0.0)
+        t = (b * s + f) / e
+        s_lo, s_hi = np.clip(-c / a, 0.0, 1.0), np.clip((b - c) / a, 0.0, 1.0)
+        lo, hi = t < 0.0, t > 1.0
+        s = np.where(lo, s_lo, np.where(hi, s_hi, s))
+        t = np.where(lo, 0.0, np.where(hi, 1.0, t))
+        s = np.where(de, s_lo, s)  # second segment a point: t = 0
+        t = np.where(de, 0.0, t)
+        s = np.where(da, 0.0, s)  # first segment a point: s = 0
+        t = np.where(da, np.where(de, 0.0, np.clip(f / e, 0.0, 1.0)), t)
+    return np.linalg.norm((p1 + d1 * s[..., None]) - (p2 + d2 * t[..., None]), axis=-1)
 
 
 @dataclass
@@ -313,11 +334,16 @@ class Scene:
         def skipped(name: str) -> bool:
             return name in skip or name.split("/")[0] in skip
 
+        a, b = np.array([c[0] for c in caps]), np.array([c[1] for c in caps])
+        rad = np.array([c[2] for c in caps])
         out = {}
-        for box in self.boxes:
-            if not skipped(box.name):
-                out[box.name] = min(_segment_box_distance(a, b, box) - rad for a, b, rad in caps)
-        for cap in self.capsules:
-            if not skipped(cap.name):
-                out[cap.name] = min(segment_distance(a, b, cap.a, cap.b) - rad - cap.r for a, b, rad in caps)
+        boxes = [bx for bx in self.boxes if not skipped(bx.name)]
+        if boxes:
+            d = (_segment_box_distances(a, b, boxes) - rad).min(axis=1)
+            out.update(zip((bx.name for bx in boxes), d.tolist()))
+        obs = [cp for cp in self.capsules if not skipped(cp.name)]
+        if obs:
+            pa, pb = np.array([cp.a for cp in obs], float), np.array([cp.b for cp in obs], float)
+            d = _segment_distances(a[None], b[None], pa[:, None], pb[:, None]) - rad - np.array([cp.r for cp in obs])[:, None]
+            out.update(zip((cp.name for cp in obs), d.min(axis=1).tolist()))
         return out
