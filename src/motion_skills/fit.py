@@ -249,6 +249,8 @@ def prepare(like: dict, demo: Demo) -> dict[str, Part]:
             t, p, r = resample(ph)
         except FitError as e:
             raise FitError(f"{ls['name']}: {e}") from None
+        if len(t) < 2:
+            raise FitError(f"{ls['name']}: phase shorter than DT")
         press = float((ls.get("contact") or {}).get("press_mm", 0.0))
         part = Part(samples=len(ph))
         if ls["kind"] == "replay":

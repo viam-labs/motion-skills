@@ -149,3 +149,13 @@ def test_wipes_of_different_sizes_average():
 def test_a_param_out_of_range_is_an_error():
     with pytest.raises(FitError, match="outside"):
         prepare(WIPE, wipe_demo("a", 500.0, 200.0))
+
+
+def test_a_replay_phase_shorter_than_dt_is_an_error():
+    ss = samples(npz("drawer"))
+    ph0 = [s for s in ss if s["phase"] == ss[0]["phase"]]
+    t0 = ph0[0]["t"]
+    for s in ph0:  # squeeze the first phase into less than DT, keeping its order
+        s["t"] = t0 + (s["t"] - t0) * 0.001
+    with pytest.raises(FitError, match="shorter than DT"):
+        prepare(DRAWER, drawer_demo(ss=ss))

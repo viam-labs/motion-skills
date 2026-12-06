@@ -440,7 +440,7 @@ async def test_find_errors_come_back_as_results():
 
 class FakeReader:
     def __init__(self, extra_s=0.0):
-        from tests.test_fit_roundtrip import samples
+        from tests.demos import samples
         self.samples = samples(np.load(ROOT / "tests" / "fixtures" / "recorded_wipe.npz"))
         self.end_s = self.samples[-1]["t"] + extra_s
 
