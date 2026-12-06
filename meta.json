@@ -1,5 +1,7 @@
 {"module_id": "viam-labs:motion-skills", "visibility": "private",
  "url": "", "description": "Run DMP skills on an arm",
  "models": [{"model": "viam-labs:motion-skills:dmp", "api": "rdk:service:generic",
-             "short_description": "Plan, check and play DMP skills with pose or visual goals"}],
+             "short_description": "Plan, check and play DMP skills with pose or visual goals"},
+            {"model": "viam-labs:motion-skills:recorder", "api": "rdk:component:sensor",
+             "short_description": "Pose, joints, jaw and a mark counter, for recording demonstrations"}],
  "entrypoint": "run.sh"}
