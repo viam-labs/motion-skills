@@ -33,3 +33,34 @@ def test_mark_and_reset():
     assert m.do({"mark": True}) == {"phase": 2}
     assert m.do({"reset": True}) == {"phase": 0}
     assert "error" in m.do({"other": 1})
+
+
+def _cfg(**attrs):
+    from viam.proto.app.robot import ComponentConfig
+    from viam.utils import dict_to_struct
+
+    return ComponentConfig(name="recorder", api="rdk:component:sensor", model="viam-labs:motion-skills:recorder",
+                           attributes=dict_to_struct(attrs))
+
+
+def test_new_twice_shares_the_mark_counter():
+    from viam.components.arm import Arm
+
+    from motion_skills.recorder import Recorder
+
+    deps = {Arm.get_resource_name("arm"): object()}
+    first = Recorder.new(_cfg(arm="arm"), deps)
+    first.marks.do({"mark": True})
+    assert Recorder.new(_cfg(arm="arm"), deps).marks.phase == 1
+    first.marks.do({"reset": True})
+
+
+def test_validate_config():
+    import pytest
+
+    from motion_skills.recorder import Recorder
+
+    with pytest.raises(ValueError, match="arm is required"):
+        Recorder.validate_config(_cfg())
+    assert list(Recorder.validate_config(_cfg(arm="arm", gripper="gripper"))[0]) == ["arm", "gripper"]
+    assert list(Recorder.validate_config(_cfg(arm="arm"))[0]) == ["arm"]

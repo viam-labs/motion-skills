@@ -33,13 +33,17 @@ class Marks:
         self.phase = 0
 
     def do(self, command: Mapping[str, Any]) -> dict:
-        if command.get("mark"):
+        if "mark" in command:
             self.phase += 1
-        elif command.get("reset"):
+        elif "reset" in command:
             self.phase = 0
         else:
             return {"error": f"unknown command {sorted(command)}: use mark or reset"}
         return {"phase": self.phase}
+
+
+# The SDK rebuilds the resource through new() on every reconfigure; keep the counter across that.
+_MARKS: dict[str, Marks] = {}
 
 
 class Recorder(Sensor, EasyResource):
@@ -48,7 +52,7 @@ class Recorder(Sensor, EasyResource):
     @classmethod
     def new(cls, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]):
         self = super().new(config, dependencies)
-        self.marks = Marks()
+        self.marks = _MARKS.setdefault(config.name, Marks())
         self.reconfigure(config, dependencies)
         return self
 
