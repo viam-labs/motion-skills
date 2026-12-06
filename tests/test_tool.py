@@ -54,3 +54,60 @@ def test_binary_ply_rejected():
     g = Geometry(center=Pose(o_z=1), mesh=Mesh(content_type="ply", mesh=ply([(0, 0, 0)], binary=True)))
     with pytest.raises(SkillError, match="binary"):
         capsules_from_geometries([g])
+
+
+def test_mesh_capsule_radius_is_the_true_max_distance_from_the_axis():
+    # long along z; vertices sit on the +-x and +-y mid-edges, so the bounds' half-diagonal (14.1) overshoots
+    verts = [(0.01, 0, -0.1), (-0.01, 0, -0.1), (0, 0.01, 0.1), (0, -0.01, 0.1)]
+    pts = [np.array(v) * 1000 for v in verts]
+    [cap] = capsules_from_geometries([Geometry(center=Pose(o_z=1), mesh=Mesh(content_type="ply", mesh=ply(verts)))])
+    assert np.isclose(cap[2], 10.0) and within(cap, pts)
+
+
+def test_mesh_capsule_segment_is_trimmed_to_the_vertices():
+    verts = [(0, 0, -0.1), (0, 0, 0.1), (0.01, 0, 0), (-0.01, 0, 0), (0, 0.01, 0), (0, -0.01, 0)]
+    pts = [np.array(v) * 1000 for v in verts]
+    [(a, b, r)] = capsules_from_geometries([Geometry(center=Pose(o_z=1), mesh=Mesh(content_type="ply", mesh=ply(verts)))])
+    assert np.isclose(r, 10.0) and within((a, b, r), pts)
+    assert np.allclose(sorted([a[2], b[2]]), [-90, 90])  # the caps reach the on-axis tips, not a radius past them
+
+
+def test_ply_without_vertex_element_and_crlf_headers():
+    g = Geometry(center=Pose(o_z=1), mesh=Mesh(content_type="ply", mesh=b"ply\nformat ascii 1.0\nend_header\n"))
+    with pytest.raises(SkillError, match="element vertex"):
+        capsules_from_geometries([g])
+    crlf = ply([(0.0, 0.0, 0.0), (0.0, 0.0, 0.1)]).replace(b"\n", b"\r\n")
+    [(a, b, r)] = capsules_from_geometries([Geometry(center=Pose(o_z=1), mesh=Mesh(content_type="ply", mesh=crlf))])
+    assert np.isclose(abs(b[2] - a[2]), 100.0)
+
+
+def test_closed_duplicates_dropped_only_when_open_ones_exist():
+    def sph(label, z):
+        return Geometry(center=Pose(z=z, o_z=1), sphere=Sphere(radius_mm=1), label=label)
+
+    caps = capsules_from_geometries([sph("base", 1), sph("f:open", 2), sph("f:closed", 3)])
+    assert [c[0][2] for c in caps] == [1, 2]
+    assert len(capsules_from_geometries([sph("f:closed", 3), sph("g", 4)])) == 2
+
+
+def test_real_robotiq_2f85_dump_is_enclosed_open_and_tight():
+    from pathlib import Path
+
+    from motion_skills.tool import _ply_vertices_mm
+
+    data = (Path(__file__).parent / "fixtures" / "robotiq_2f85_geometries.bin").read_bytes()
+    geos, i = [], 0
+    while i < len(data):
+        n = int.from_bytes(data[i:i + 4], "little")
+        g = Geometry()
+        g.ParseFromString(data[i + 4:i + 4 + n])
+        geos.append(g)
+        i += 4 + n
+    caps = capsules_from_geometries(geos)
+    kept = [g for g in geos if not g.label.endswith(":closed")]
+    assert len(caps) == len(kept) < len(geos)
+    base = next(c for g, c in zip(kept, caps) if g.label == "base:1")
+    assert 42 < base[2] < 43  # was 56.2 from the bounds diagonal
+    for g, c in zip(kept, caps):
+        if g.mesh.mesh:
+            assert within(c, list(_ply_vertices_mm(g.mesh.mesh)))

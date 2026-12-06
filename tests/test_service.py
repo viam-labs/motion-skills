@@ -345,6 +345,22 @@ async def test_machine_state_tool_capsules_move_into_the_flange_frame(monkeypatc
     assert np.allclose(a, [100, 0, -150]) and np.allclose(b, a) and r == 5  # fake parent shifts x by 100
 
 
+async def test_tool_capsules_apply_the_gripper_frame_rotation(monkeypatch):
+    class FakeGripper_:
+        async def get_geometries(self):
+            return [Geometry(center=Pose(x=10, o_z=1), sphere=Sphere(radius_mm=5))]
+
+    st = state_with(monkeypatch, [])
+
+    async def rotated(query, destination):  # the gripper frame is the flange's, turned 90 deg about z, 100 mm out on x
+        return PoseInFrame(reference_frame=destination, pose=Pose(x=100, o_z=1, theta=90))
+
+    monkeypatch.setattr(svc_mod.MODULE.parent, "transform_pose", rotated)
+    monkeypatch.setattr(svc_mod.Gripper, "from_robot", staticmethod(lambda robot, name: FakeGripper_()))
+    [(a, b, r)] = await st.tool_capsules("grip")
+    assert np.allclose(a, [100, 10, 0]) and np.allclose(b, a) and r == 5  # local +x lands on flange +y
+
+
 def test_validate_config_tool_is_optional_but_checked():
     from viam.proto.app.robot import ComponentConfig
     from viam.utils import dict_to_struct
