@@ -136,7 +136,9 @@ def test_an_off_size_wipe_plays_its_recorded_path():
     start = (REF["wipe/200x200/approach_R"][0], REF["wipe/200x200/approach"][0])
     played = {x.name: x for x in place(from_dict(skill), {"w_mm": 300, "h_mm": 200}, WIPE_GOAL, start)
               if x.kind == "arm"}["wipe"].p
-    recorded = np.array([[s["x"], s["y"], s["z"]] for s in rec if s["phase"] == WIPE_PHASE])
+    ph = [s for s in rec if s["phase"] == WIPE_PHASE]
+    recorded = np.array([[s["x"], s["y"], s["z"]] for s in ph])
+    assert abs(len(played) * DT - (ph[-1]["t"] - ph[0]["t"])) < 0.1  # keep_speed: the recorded duration
     flat = lambda y: np.column_stack([y[:, :2], np.zeros(len(y))])  # pressed z comes from like
     assert path_err(flat(played), flat(recorded)) < 2.0
 
@@ -151,7 +153,7 @@ def test_a_param_out_of_range_is_an_error():
         prepare(WIPE, wipe_demo("a", 500.0, 200.0))
 
 
-def test_a_replay_phase_shorter_than_dt_is_an_error():
+def test_a_phase_shorter_than_dt_is_an_error():
     ss = samples(npz("drawer"))
     ph0 = [s for s in ss if s["phase"] == ss[0]["phase"]]
     t0 = ph0[0]["t"]

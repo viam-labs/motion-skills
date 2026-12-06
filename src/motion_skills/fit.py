@@ -91,6 +91,8 @@ def resample(samples: list[dict]):
     src = np.array([s["t"] for s in keep]) - keep[0]["t"]
     pts = np.array([_p(s) for s in keep])
     grid = np.arange(0.0, src[-1] + 1e-9, DT)
+    if len(grid) < 2:
+        raise FitError("phase shorter than DT")
     p = np.column_stack([np.interp(grid, src, pts[:, k]) for k in range(3)])
     qs = [pr.quaternion_from_matrix(_r(s)) for s in keep]
     r = []
@@ -249,8 +251,6 @@ def prepare(like: dict, demo: Demo) -> dict[str, Part]:
             t, p, r = resample(ph)
         except FitError as e:
             raise FitError(f"{ls['name']}: {e}") from None
-        if len(t) < 2:
-            raise FitError(f"{ls['name']}: phase shorter than DT")
         press = float((ls.get("contact") or {}).get("press_mm", 0.0))
         part = Part(samples=len(ph))
         if ls["kind"] == "replay":
