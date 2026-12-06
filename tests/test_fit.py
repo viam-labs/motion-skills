@@ -3,7 +3,7 @@ import pytest
 import pytransform3d.rotations as pr
 
 from motion_skills.dmp import DT
-from motion_skills.fit import FitError, resample, rows, split, still
+from motion_skills.fit import FitError, check_synced, resample, rows, split, still
 
 
 def sample(t, x, phase, y=0.0, z=0.0, theta=0.0):
@@ -92,3 +92,12 @@ def test_resample_slerps_the_short_way_across_the_theta_wrap():
     rec = [sample(0.0, 0.0, 0, theta=170.0), sample(2 * DT, 0.0, 0, theta=-170.0)]
     t, p, r = resample(rec)
     assert abs(angle_between(r[0], r[len(r) // 2]) - 10.0) < 1e-6
+
+
+
+def test_check_synced():
+    check_synced([sample(9.5, 0, 0)], 10.0)
+    with pytest.raises(FitError, match="no samples"):
+        check_synced([], 10.0)
+    with pytest.raises(FitError, match="3.0 s before the end"):
+        check_synced([sample(7.0, 0, 0)], 10.0)

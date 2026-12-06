@@ -98,6 +98,29 @@ def wipe(w):
     return skill, ref
 
 
+def recorded(d, w):
+    """Recorder-shaped rows of the demonstrations (tests/test_fit_roundtrip.py)."""
+    import kinematics as k
+    rec = json.loads(d.DEMO_FILE.read_text())
+    t = np.array(rec["t"])
+    phase = np.searchsorted([rec["pregrasp_t"], rec["grasp_t"], rec["release_t"]], t, side="right")
+    np.savez_compressed(ROOT / "tests" / "fixtures" / "recorded_drawer.npz", t=t, pose=np.array(rec["pose"]),
+                        phase=phase, goal_R=handle_frame(d, d.cabinets_from_config()[rec["cabinet"]], rec["drawer"])[0],
+                        goal_p=handle_frame(d, d.cabinets_from_config()[rec["cabinet"]], rec["drawer"])[1])
+    s = w.scripted_recording(k.Chain())  # approach + press: analytic, boundaries known
+    ts = np.array(s["t"])
+    keep = ts <= s["wipe_start_t"] + 1e-9
+    t_ap, pose_ap = ts[keep], np.array(s["pose"])[keep]
+    ph_ap = np.where(t_ap <= s["wipe_start_t"] - (w.PRESS_S - 1e-9), 0, 1)  # approach ends where the press starts
+    real = json.loads(w.DEMO_FILE.read_text())
+    rt = np.array(real["t"])
+    win = (rt >= real["wipe_start_t"]) & (rt <= real["wipe_end_t"])
+    t_w = rt[win] - rt[win][0] + t_ap[-1] + 0.02
+    np.savez_compressed(ROOT / "tests" / "fixtures" / "recorded_wipe.npz",
+                        t=np.concatenate([t_ap, t_w]), pose=np.vstack([pose_ap, np.array(real["pose"])[win]]),
+                        phase=np.concatenate([ph_ap, np.full(win.sum(), 2)]))
+
+
 def main():
     if len(sys.argv) != 2:
         print("usage: uv run scripts/convert_examples.py <viam-mujoco-sim checkout>", file=sys.stderr)
@@ -113,6 +136,7 @@ def main():
         (ROOT / "skills" / f"{name}.json").write_text(json.dumps(skill, indent=1) + "\n")
         ref.update(r)
     np.savez_compressed(ROOT / "tests" / "fixtures" / "reference_paths.npz", **ref)
+    recorded(d, w)
     print("wrote", ", ".join(sorted(p.name for p in (ROOT / "skills").glob("*.json"))))
 
 

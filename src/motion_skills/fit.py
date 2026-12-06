@@ -5,11 +5,14 @@ vector, degrees) in the arm's base frame, and phase (int, stepped by the recorde
 
 from __future__ import annotations
 
+import copy
+
 import numpy as np
 import pytransform3d.rotations as pr
 
-from .dmp import DT
+from .dmp import DT, fit_cartesian, fit_position, rollout
 from .kinematics import matrix_to_ov, ov_to_matrix
+from .skill import from_dict
 
 STILL_MM = 0.5
 STILL_DEG = 0.5
@@ -92,3 +95,65 @@ def resample(samples: list[dict]):
         w = float(np.clip((g - src[i]) / (src[i + 1] - src[i]), 0.0, 1.0))
         r.append(pr.matrix_from_quaternion(pr.quaternion_slerp(qs[i], qs[i + 1], w, shortest_path=True)))
     return grid, p, r
+
+
+SYNC_SLACK_S = 1.0
+
+
+def check_synced(samples: list[dict], end_t: float) -> None:
+    """end_t: the sequence's end, in the samples' time base (s)."""
+    if not samples:
+        raise FitError("the sequence's data hasn't synced yet (no samples)")
+    gap = end_t - max(s["t"] for s in samples)
+    if gap > SYNC_SLACK_S:
+        raise FitError(f"the sequence's data hasn't synced yet (last sample {gap:.1f} s before the end)")
+
+
+def _err_mm(fit: dict, p: np.ndarray) -> float:
+    y, _ = rollout(fit)
+    u = np.linspace(0, 1, len(p))
+    yi = np.column_stack([np.interp(u, np.linspace(0, 1, len(y)), y[:, k]) for k in range(3)])
+    return round(float(np.linalg.norm(yi - p, axis=1).max()), 2)
+
+
+def fit_skill(like: dict, samples: list[dict], goal, params: dict, name: str, sequence: str):
+    """like: the layout skill as its JSON dict. goal: the demonstration goal's (R, p), base frame.
+    Returns (skill dict, per-segment report)."""
+    motion = [s for s in like["segments"] if s["kind"] != "gripper"]
+    try:
+        phases = iter(split(samples, len(motion)))
+    except FitError as e:
+        raise FitError(f"{e} ({', '.join(s['name'] for s in motion)})") from None
+    rg, pg = goal
+    segs, report = [], []
+    for ls in like["segments"]:
+        seg = copy.deepcopy(ls)
+        if ls["kind"] == "gripper":
+            segs.append(seg)
+            continue
+        ph = next(phases)
+        t, p, r = resample(ph)
+        press = float((ls.get("contact") or {}).get("press_mm", 0.0))
+        entry = {"name": ls["name"], "kind": ls["kind"], "samples": len(ph)}
+        if ls["kind"] == "replay":
+            if not press:  # a pressed replay keeps like's analytic descent (the spec, Fitting step 6)
+                seg["poses"] = rows(p, r, goal)
+        elif ls.get("frame", "goal") == "world":
+            seg["fit"] = fit_cartesian(t, p, r, int(ls["fit"]["n_weights"]))
+            entry["fit_error_mm"] = _err_mm(seg["fit"], p)  # rollout handles cartesian fits and returns mm
+        else:
+            if ls["fit"]["type"] != "position":
+                raise FitError(f"{ls['name']}: a goal-frame dmp must be a position fit")
+            pgf = (p - pg) @ rg  # rg.T @ (p - pg), row-wise
+            if press:
+                pgf[:, 2] = ls["fit"]["start"][2]  # like's pressed z already includes press_mm: don't add it again
+            ov = matrix_to_ov(rg.T @ r[len(r) // 2])
+            seg["fit"] = fit_position(t, pgf, ov, int(ls["fit"]["n_weights"]))
+            entry["fit_error_mm"] = _err_mm(seg["fit"], pgf)
+        segs.append(seg)
+        report.append(entry)
+    skill = {"format": like["format"], "name": name, "goal": copy.deepcopy(like.get("goal", {})),
+             "params": {k: {**v, "demo": float(params.get(k, v["demo"]))} for k, v in like.get("params", {}).items()},
+             "segments": segs, "demo": {"sequence": sequence, "like": like["name"]}}
+    from_dict(skill)  # raises SkillError when the result isn't a valid skill
+    return skill, report
