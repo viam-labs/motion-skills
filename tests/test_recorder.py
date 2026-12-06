@@ -9,6 +9,7 @@ from motion_skills import recorder as recmod
 from motion_skills import service
 from motion_skills.dataset import load
 from motion_skills.fit import GOAL_KEYS
+from motion_skills.kinematics import ov_to_matrix
 from motion_skills.recorder import Marks, reading
 from tests.demos import npz, samples, write_tabular
 
@@ -140,3 +141,28 @@ async def test_recorded_readings_load_as_a_demo_with_that_goal(parent, tmp_path)
     demos, skipped = load(path)
     assert skipped == []
     assert np.allclose(demos[0].goal[1], [200, 10, 50]) and demos[0].params == {"w_mm": 300.0}
+
+
+async def test_tilted_goal_orientation_round_trips(parent, tmp_path):
+    r = make_recorder()
+    await r.do_command({"goal": {"pose": {"x": 1, "o_x": 1, "o_y": 0, "o_z": 0, "theta": 30}, "frame": "cabinet"}})
+    extra = {k: v for k, v in (await r.get_readings()).items() if k.startswith("goal_")}
+    path = write_tabular(tmp_path / "t.parquet", [("s1", samples(npz("drawer")), extra)])
+    demos, _ = load(path)
+    assert np.allclose(demos[0].goal[0], ov_to_matrix(1, 0, 0, 30), atol=1e-6)
+
+
+async def test_goal_with_mark_or_reset_is_an_error_and_changes_nothing(parent):
+    r = make_recorder()
+    for c in ({"mark": True}, {"reset": True}):
+        assert "separately" in (await r.do_command({"goal": {"pose": {"x": 1}}, **c}))["error"]
+    assert r.marks.goal is None and r.marks.phase == 0
+
+
+async def test_bad_goal_shapes_and_non_finite_poses_are_errors(parent):
+    r = make_recorder()
+    for g in ("cabinet", {"frame": "world"}, {"pose": 3}):
+        assert "pose goal" in (await r.do_command({"goal": g}))["error"]
+    out = await r.do_command({"goal": {"pose": {"x": float("nan")}}})
+    assert "finite" in out["error"] and r.marks.goal is None
+    assert "ValueError" in (await r.do_command({"params": {"w": "x"}}))["error"]

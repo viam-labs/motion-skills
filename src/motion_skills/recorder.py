@@ -87,10 +87,12 @@ class Recorder(Sensor, EasyResource):
 
     async def do_command(self, command: Mapping[str, Any], *, timeout=None, **kwargs) -> Mapping[str, Any]:
         if "goal" in command or "params" in command:
+            if "mark" in command or "reset" in command:
+                return {"error": "send mark/reset separately from goal/params"}
             try:
                 return await self._set(command)
             except Exception as e:  # a bad frame or value comes back as a result, like the service's errors
-                return {"error": str(e)}
+                return {"error": f"{type(e).__name__}: {e}"}
         return self.marks.do(command)
 
     async def _set(self, command: Mapping[str, Any]) -> dict:
@@ -100,10 +102,17 @@ class Recorder(Sensor, EasyResource):
                     isinstance(v, (int, float)) and not isinstance(v, bool) and np.isfinite(v) for v in params.values()):
                 raise ValueError(f"params must map names to finite numbers, got {params!r}")
         if "goal" in command:
+            # Send goal and reset sequentially: a reset that lands while the goal resolves is overwritten.
             from . import service  # at call time: main.py sets service.MODULE after import
 
-            (rg, pg), _ = await service.MachineState(self.arm, self.arm_name).goal_pose(command["goal"])
-            self.marks.goal = [*map(float, pg), *map(float, matrix_to_ov(rg))]
+            g = command["goal"]
+            if not isinstance(g, Mapping) or not isinstance(g.get("pose"), Mapping):
+                raise ValueError('the recorder takes a pose goal: {"pose": {...}, "frame": optional}')
+            (rg, pg), _ = await service.MachineState(self.arm, self.arm_name).goal_pose(g)
+            goal = [*map(float, pg), *map(float, matrix_to_ov(rg))]
+            if not np.isfinite(goal).all():
+                raise ValueError("goal pose must be finite numbers")
+            self.marks.goal = goal
         if params is not None:
             self.marks.params = {k: float(v) for k, v in params.items()}
         return {"phase": self.marks.phase, **self.marks.extra()}
