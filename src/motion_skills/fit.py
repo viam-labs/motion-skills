@@ -18,6 +18,9 @@ STILL_MM = 0.5
 STILL_DEG = 0.5
 STILL_HALF_WINDOW_S = 0.1
 
+# Reading keys the recorder adds while a goal is set: the goal's pose in the arm's base frame.
+GOAL_KEYS = ("goal_x", "goal_y", "goal_z", "goal_o_x", "goal_o_y", "goal_o_z", "goal_theta")
+
 
 class FitError(ValueError):
     pass

@@ -1,0 +1,35 @@
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+
+from tests.demos import ROOT, npz, samples, write_tabular
+
+
+def build(tmp_path) -> Path:
+    tar = ROOT / subprocess.run([str(ROOT / "scripts" / "build_training.sh")], check=True, capture_output=True,
+                                text=True).stdout.strip()
+    with tarfile.open(tar) as t:
+        names = set(t.getnames())
+        t.extractall(tmp_path / "pkg", filter="data")
+    for need in ("./setup.py", "./model/training.py", "./model/skills/drawer_open.json",
+                 "./motion_skills/fit.py", "./motion_skills/kinematics.py"):
+        assert need in names, need
+    assert not any(n.endswith(("service.py", "recorder.py", "cloud.py")) for n in names)
+    return tmp_path / "pkg"
+
+
+def test_package_imports_without_viam(tmp_path):
+    pkg = build(tmp_path)
+    code = "import sys; sys.modules['viam'] = None; sys.path.insert(0, sys.argv[1]); import model.training"
+    subprocess.run([sys.executable, "-I", "-c", code, str(pkg)], check=True)
+
+
+def test_package_runs_as_a_module(tmp_path):
+    pkg = build(tmp_path)
+    tab = write_tabular(tmp_path / "tabular.parquet", [("s1", samples(npz("drawer")), {})])
+    out = tmp_path / "out"
+    subprocess.run([sys.executable, "-m", "model.training", f"--tabular_data_file={tab}",
+                    f"--model_output_directory={out}", "--like='drawer_open'", "--skill=d1"],
+                   check=True, cwd=pkg)
+    assert sorted(p.name for p in out.iterdir()) == ["model_metrics.json", "report.json", "skill.json"]
