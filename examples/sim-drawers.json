@@ -1,0 +1,96 @@
+{
+ "modules": [
+  {
+   "type": "local",
+   "name": "motion-skills",
+   "executable_path": "/ABSOLUTE/PATH/TO/motion-skills/run.sh"
+  },
+  {
+   "type": "registry",
+   "name": "viam_detections-to-segments",
+   "module_id": "viam:detections-to-segments",
+   "version": "1.4.0"
+  }
+ ],
+ "services": [
+  {
+   "name": "handle-color",
+   "api": "rdk:service:vision",
+   "model": "rdk:builtin:color_detector",
+   "attributes": {
+    "camera_name": "scene-cam",
+    "detect_color": "#FF7300",
+    "hue_tolerance_pct": 0.06,
+    "label": "handle",
+    "segment_size_px": 100
+   }
+  },
+  {
+   "name": "handle-finder",
+   "api": "rdk:service:vision",
+   "model": "viam:vision:detections-to-segments",
+   "attributes": {
+    "camera_name": "scene-cam",
+    "detector_name": "handle-color",
+    "confidence_threshold_pct": 0.5,
+    "mean_k": 5,
+    "sigma": 1.25
+   }
+  },
+  {
+   "name": "right-color",
+   "api": "rdk:service:vision",
+   "model": "rdk:builtin:color_detector",
+   "attributes": {
+    "camera_name": "right-cam",
+    "detect_color": "#FF7300",
+    "hue_tolerance_pct": 0.06,
+    "label": "handle",
+    "segment_size_px": 100
+   }
+  },
+  {
+   "name": "right-finder",
+   "api": "rdk:service:vision",
+   "model": "viam:vision:detections-to-segments",
+   "attributes": {
+    "camera_name": "right-cam",
+    "detector_name": "right-color",
+    "confidence_threshold_pct": 0.5,
+    "mean_k": 5,
+    "sigma": 1.25
+   }
+  },
+  {
+   "name": "skills",
+   "api": "rdk:service:generic",
+   "model": "viam-labs:motion-skills:dmp",
+   "attributes": {
+    "arm": "arm",
+    "gripper": "gripper",
+    "vision": [
+     "handle-finder",
+     "right-finder"
+    ],
+    "skills": {
+     "drawer_open": "/ABSOLUTE/PATH/TO/motion-skills/skills/drawer_open.json"
+    },
+    "obstacles": [
+     "cabinet-left",
+     "cabinet-center",
+     "cabinet-right"
+    ],
+    "floor_z_mm": 0,
+    "tool": {
+     "length_mm": 175,
+     "radius_mm": 50
+    },
+    "min_clearance_mm": 10,
+    "playback": {
+     "waypoint_ms": 20,
+     "max_joint_deg_s": 60
+    }
+   }
+  }
+ ]
+}

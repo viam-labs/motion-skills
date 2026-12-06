@@ -1,0 +1,36 @@
+{
+ "modules": [
+  {
+   "type": "local",
+   "name": "motion-skills",
+   "executable_path": "/ABSOLUTE/PATH/TO/motion-skills/run.sh"
+  }
+ ],
+ "services": [
+  {
+   "name": "skills",
+   "api": "rdk:service:generic",
+   "model": "viam-labs:motion-skills:dmp",
+   "attributes": {
+    "arm": "arm",
+    "gripper": "wiper",
+    "skills": {
+     "wipe_patch": "/ABSOLUTE/PATH/TO/motion-skills/skills/wipe_patch.json"
+    },
+    "obstacles": [
+     "table"
+    ],
+    "floor_z_mm": 0,
+    "tool": {
+     "length_mm": 20,
+     "radius_mm": 50
+    },
+    "min_clearance_mm": 10,
+    "playback": {
+     "waypoint_ms": 20,
+     "max_joint_deg_s": 60
+    }
+   }
+  }
+ ]
+}
