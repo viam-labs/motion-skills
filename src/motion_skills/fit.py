@@ -293,8 +293,7 @@ def combine(like: dict, demos: list[dict[str, Part]], name: str, sequences: list
                 stack = [stretch_rows(p.rows, n) for p in parts]
                 avg = mean_rows(stack)
                 seg["poses"] = avg.tolist()
-                entry["spread_mm"] = round(max(float(np.linalg.norm(s[:, :3] - avg[:, :3], axis=1).max())
-                                               for s in stack), 2)
+                entry["spread_mm"] = round(max(path_err(avg[:, :3], p.rows[:, :3]) for p in parts), 2)
         else:
             seg["fit"] = mean_fit([p.fit for p in parts])
             entry["fit_error_mm"] = [p.fit_error_mm for p in parts]

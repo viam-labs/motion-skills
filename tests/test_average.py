@@ -103,6 +103,22 @@ def test_report_lists_per_demo_errors_and_goal_frame_spread():
     assert r["pull"]["samples"] == [r["pull"]["samples"][0]] * 2
 
 
+def test_replay_spread_measures_the_path_not_the_timing():
+    ss = samples(npz("drawer"))
+    pull = [i for i, s in enumerate(ss) if s["phase"] == 2]  # reach 0, move_in 1, pull 2
+    t0, t1 = ss[pull[0]]["t"], ss[pull[-1]]["t"]
+    slow = [dict(s) for s in ss]
+    for i in pull:  # same positions, retimed: the first half takes twice as long
+        u = (ss[i]["t"] - t0) / (t1 - t0)
+        slow[i]["t"] = t0 + (t1 - t0) * (2 * u if u < 0.5 else 1 + (u - 0.5)) / 1.5
+    for i in range(pull[-1] + 1, len(ss)):
+        slow[i]["t"] = ss[i]["t"] + (t1 - t0) / 3
+    parts = [prepare(DRAWER, drawer_demo(q, x)) for q, x in (("a", ss), ("b", slow))]
+    _, report = combine(DRAWER, parts, "d", ["a", "b"])
+    spread = {e["name"]: e for e in report}["pull"]["spread_mm"]
+    assert spread < 3.0  # same path: only the average's chord across a curve remains (1.41 mm); point by point it was 26.8
+
+
 def test_prepare_then_combine_is_fit_demos():
     d = drawer_demo()
     assert combine(DRAWER, [prepare(DRAWER, d)], "d", ["a"]) == fit_demos(DRAWER, [d], "d")
