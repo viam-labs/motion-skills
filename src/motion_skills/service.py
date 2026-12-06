@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from typing import Any, ClassVar, Mapping, Sequence
 
 import numpy as np
@@ -201,9 +202,16 @@ class Runner:
             if len(f) != 2 or f[0] not in "+-" or f[1] not in "xyz":
                 raise SkillError(f"goal front must be one of +x -x +y -y +z -z, not {f!r}")
             front = rot[:, "xyz".index(f[1])] * (1.0 if f[0] == "+" else -1.0)
+        offset = None
+        if "offset" in goal:  # {x, y, z} mm in the goal frame: a calibration for the estimator's bias
+            o = goal["offset"]
+            if not isinstance(o, Mapping) or set(o) - set("xyz") or not all(
+                    isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in o.values()):
+                raise SkillError(f"goal offset must be a mapping of x, y, z to finite numbers (mm), not {o!r}")
+            offset = rot @ np.array([float(o.get(k, 0)) for k in "xyz"])
         objects = await self.state.vision_objects(goal["vision"], goal["camera"])
         centre, dist = goal_mod.pick(objects, goal["label"], near_pose[1], float(goal.get("within_mm", 100)), front,
-                                      float(goal.get("inset_mm", 0)))
+                                      offset)
         found = {"source": "vision", "pose": dict(zip("xyz", (round(float(v), 1) for v in centre))), "distance_mm": round(float(dist), 1)}
         return (rot, centre), await self.state.owner(frame, obstacles), found
 
