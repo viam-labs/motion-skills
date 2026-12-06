@@ -69,3 +69,15 @@ def test_parse_pcd_rejects_bad_input():
         parse_pcd(head.replace("COUNT 1 1 1", "COUNT 1 1 2").encode() + bytes(24))
     with pytest.raises(GoalError, match="TYPE"):
         parse_pcd(head.replace("TYPE F F F", "TYPE F F X").encode() + bytes(24))
+
+
+def test_inset_moves_the_centre_back_along_front():
+    pts = np.array([[40.0, 0, 390]])
+    front = np.array([1.0, 0, 0])
+    c, dist = pick([("handle", pts)], "handle", np.array([35.0, 0, 390]), 20.0, front=front, inset_mm=5.0)
+    assert np.allclose(c, [35, 0, 390]) and np.isclose(dist, 0.0)
+
+
+def test_inset_needs_front():
+    with pytest.raises(GoalError, match="inset"):
+        pick([("handle", np.zeros((1, 3)))], "handle", np.zeros(3), 20.0, inset_mm=5.0)

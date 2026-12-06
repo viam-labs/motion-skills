@@ -49,11 +49,15 @@ def centre(points: np.ndarray, front: np.ndarray | None = None, layer_mm: float 
 
 
 def pick(objects: list[tuple[str, np.ndarray]], label: str, near: np.ndarray, within_mm: float,
-         front: np.ndarray | None = None):
+         front: np.ndarray | None = None, inset_mm: float = 0.0):
     """objects: (label, points (N, 3) mm) in one frame. Returns (centre, distance from near) of the
-    object labelled `label` whose centre is closest to near, within within_mm."""
+    object labelled `label` whose centre is closest to near, within within_mm. `inset_mm` shifts each
+    centre that far back against `front` (a curved bar's visible front layer sits proud of its axis)."""
+    if inset_mm and front is None:
+        raise GoalError("inset_mm needs front")
+    shift = inset_mm * front if inset_mm else 0.0
     found = [(float(np.linalg.norm(c - near)), c) for c in
-             (centre(pts, front) for lab, pts in objects if lab == label and len(pts))]
+             (centre(pts, front) - shift for lab, pts in objects if lab == label and len(pts))]
     best = min(found, key=lambda x: x[0]) if found else None
     if not found or not best[0] <= within_mm:
         seen = f"; closest {best[0]:.0f} mm" if found else ""

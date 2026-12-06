@@ -353,3 +353,18 @@ def test_validate_config_tool_is_optional_but_checked():
     svc_mod.DmpSkills.validate_config(ok)
     with pytest.raises(ValueError, match="tool needs length_mm and radius_mm"):
         svc_mod.DmpSkills.validate_config(_cfg(tool={"length_mm": 1}))
+
+
+async def test_visual_goal_inset_is_passed_through():
+    p = REF["wipe/goal_p"]
+    state = FakeState(objects=[("handle", np.array([p + [8.0, 0, 0]]))])
+
+    async def goal_pose(goal):
+        q = goal["pose"]
+        return (np.eye(3), np.array([q["x"], q["y"], q["z"]])), goal.get("frame")
+
+    state.goal_pose = goal_pose
+    goal = {"vision": "finder", "camera": "cam", "label": "handle", "frame": "table",
+            "near": {"x": p[0], "y": p[1], "z": p[2]}, "within_mm": 50, "front": "+x", "inset_mm": 8}
+    out = await runner(state).do({"plan": {"skill": "wipe_patch", "params": {}, "goal": goal}})
+    assert abs(out["goal"]["distance_mm"]) < 1e-6 and np.isclose(out["goal"]["pose"]["x"], p[0], atol=0.1)

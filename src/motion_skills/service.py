@@ -200,7 +200,8 @@ class Runner:
                 raise SkillError(f"goal front must be one of +x -x +y -y +z -z, not {f!r}")
             front = rot[:, "xyz".index(f[1])] * (1.0 if f[0] == "+" else -1.0)
         objects = await self.state.vision_objects(goal["vision"], goal["camera"])
-        centre, dist = goal_mod.pick(objects, goal["label"], near_pose[1], float(goal.get("within_mm", 100)), front)
+        centre, dist = goal_mod.pick(objects, goal["label"], near_pose[1], float(goal.get("within_mm", 100)), front,
+                                      float(goal.get("inset_mm", 0)))
         found = {"source": "vision", "pose": dict(zip("xyz", (round(float(v), 1) for v in centre))), "distance_mm": round(float(dist), 1)}
         return (rot, centre), await self.state.owner(frame, obstacles), found
 
