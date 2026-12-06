@@ -1,0 +1,250 @@
+"""viam-labs:motion-skills:dmp: run DMP skills on an arm. See the spec's DoCommand API."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Any, ClassVar, Mapping, Sequence
+
+import numpy as np
+from viam.components.arm import Arm
+from viam.components.gripper import Gripper
+from viam.logging import getLogger
+from viam.proto.app.robot import ComponentConfig
+from viam.proto.common import KinematicsFileFormat, Pose, PoseInFrame, ResourceName
+from viam.resource.base import ResourceBase
+from viam.resource.easy_resource import EasyResource
+from viam.resource.types import Model, ModelFamily
+from viam.services.generic import Generic
+from viam.services.vision import VisionClient
+from viam.utils import struct_to_dict
+
+from . import goal as goal_mod
+from .kinematics import Box, CapsuleObstacle, Chain, Scene, matrix_to_ov, ov_to_matrix
+from .plan import Limits, plan
+from .playback import PlaybackError, play
+from .skill import SkillError, describe, load, resolve_params
+
+LOGGER = getLogger(__name__)
+MODULE = None  # set by main.py: the running Module, for its parent connection
+
+
+def _pose_rp(p: Pose):
+    return ov_to_matrix(p.o_x, p.o_y, p.o_z, p.theta), np.array([p.x, p.y, p.z])
+
+
+def _pose(r, p) -> Pose:
+    ox, oy, oz, th = matrix_to_ov(r)
+    return Pose(x=p[0], y=p[1], z=p[2], o_x=ox, o_y=oy, o_z=oz, theta=th)
+
+
+class MachineState:
+    """Machine state in the arm's base frame, through the module's parent connection."""
+
+    def __init__(self, arm: Arm, arm_name: str):
+        self.arm, self.arm_name = arm, arm_name
+
+    @property
+    def parent(self):
+        if MODULE is None or MODULE.parent is None:
+            raise RuntimeError("the module has no parent connection yet")
+        return MODULE.parent
+
+    async def _base(self):
+        """World -> base: (R, p) of the base in world."""
+        t = await self.parent.transform_pose(PoseInFrame(reference_frame=f"{self.arm_name}_origin", pose=Pose(o_z=1)), "world")
+        return _pose_rp(t.pose)
+
+    async def _to_base(self, frame: str, pose: Pose):
+        t = await self.parent.transform_pose(PoseInFrame(reference_frame=frame, pose=pose), f"{self.arm_name}_origin")
+        return _pose_rp(t.pose)
+
+    async def chain(self) -> Chain:
+        reply = await self.arm.get_kinematics()  # (format, data) or (format, data, meshes)
+        fmt, data = reply[0], reply[1]
+        if fmt == KinematicsFileFormat.KINEMATICS_FILE_FORMAT_URDF:
+            raise SkillError("URDF kinematics not supported yet")
+        return Chain(json.loads(data))
+
+    async def joints(self) -> np.ndarray:
+        return np.radians(list((await self.arm.get_joint_positions()).values))
+
+    async def goal_pose(self, goal: dict):
+        p = goal["pose"]
+        pose = Pose(x=p.get("x", 0), y=p.get("y", 0), z=p.get("z", 0), o_x=p.get("o_x", 0), o_y=p.get("o_y", 0),
+                    o_z=p.get("o_z", 1), theta=p.get("theta", 0))
+        frame = goal.get("frame", "world")
+        return await self._to_base(frame, pose), (None if frame == "world" else frame)
+
+    async def frame_rotation(self, frame: str) -> np.ndarray:
+        return (await self._to_base(frame, Pose(o_z=1)))[0]
+
+    async def owner(self, frame: str, obstacles: Sequence[str]) -> str | None:
+        """The obstacle component a goal frame belongs to: itself, or the nearest ancestor that is one."""
+        parents = {p.frame.reference_frame: p.frame.pose_in_observer_frame.reference_frame
+                   for p in await self.parent.get_frame_system_config()}
+        while frame and frame != "world":
+            if frame in obstacles:
+                return frame
+            frame = parents.get(frame)
+        return None
+
+    async def obstacles(self, names: Sequence[str], floor_z_mm: float | None) -> Scene:
+        boxes, caps = [], []
+        await self.parent.refresh()
+        for name in names:
+            found = [r for r in self.parent.resource_names if r.name == name]
+            if not found:
+                raise SkillError(f"obstacle {name} not found")
+            comp = self.parent.get_component(found[0]) if found[0].type == "component" else self.parent.get_service(found[0])
+            for g in await comp.get_geometries():
+                r, p = await self._to_base(name, g.center)
+                label = f"{name}/{g.label or 'geometry'}"
+                which = g.WhichOneof("geometry_type")
+                if which == "box":
+                    half = np.array([g.box.dims_mm.x, g.box.dims_mm.y, g.box.dims_mm.z]) / 2.0
+                    boxes.append(Box(label, -half, half, r, p))
+                elif which == "capsule":
+                    half = max(g.capsule.length_mm / 2.0 - g.capsule.radius_mm, 0.0)
+                    caps.append(CapsuleObstacle(label, p - r[:, 2] * half, p + r[:, 2] * half, g.capsule.radius_mm))
+                else:
+                    raise SkillError(f"{label}: {which} obstacles aren't supported (boxes and capsules only)")
+        if floor_z_mm is not None:
+            rb, pb = await self._base()  # base in world: world z -> base frame
+            big = 5000.0
+            # a floor box in world, expressed in the base frame
+            boxes.append(Box("floor", np.array([-big, -big, floor_z_mm - 100.0]), np.array([big, big, floor_z_mm]),
+                             rb.T, -rb.T @ pb))
+        return Scene(boxes, capsules=caps)
+
+    async def vision_objects(self, vision: str, camera: str):
+        svc = VisionClient.from_robot(self.parent, vision)
+        out = []
+        for obj in await svc.get_object_point_clouds(camera):
+            frame = obj.geometries.reference_frame or camera
+            r, p = await self._to_base(frame, Pose(o_z=1))
+            pts = goal_mod.parse_pcd(obj.point_cloud) * 1000.0  # Viam point clouds are in metres
+            label = obj.geometries.geometries[0].label if obj.geometries.geometries else ""
+            out.append((label, pts @ r.T + p))
+        return out
+
+
+class Runner:
+    """Everything but Viam registration: testable with fakes."""
+
+    def __init__(self, skills: Mapping[str, str], state, arm, gripper, config: Mapping[str, Any]):
+        self.skills = {name: load(path) for name, path in skills.items()}
+        self.state, self.arm, self.gripper, self.config = state, arm, gripper, config
+        self.run_task: asyncio.Task | None = None  # only runs: a plan never replaces it
+
+    def limits(self) -> Limits:
+        pb = self.config.get("playback", {})
+        return Limits(max_joint_deg_s=float(pb.get("max_joint_deg_s", 60)),
+                      min_clearance_mm=float(self.config.get("min_clearance_mm", 10)))
+
+    async def do(self, command: Mapping[str, Any]) -> dict:
+        if "skills" in command:
+            return {name: describe(s) for name, s in self.skills.items()}
+        if "stop" in command:
+            self.cancel()
+            await self.arm.stop()
+            return {"ok": True}
+        if "plan" in command:
+            return await self._go(command["plan"], move=False)
+        if "run" in command:
+            if self.running:
+                return {"ok": False, "error": "a run is in progress"}
+            self.run_task = asyncio.ensure_future(self._go(command["run"], move=True))
+            try:
+                return await asyncio.shield(self.run_task)
+            except asyncio.CancelledError:
+                return {"ok": False, "error": "stopped"}
+        return {"ok": False, "error": f"unknown command {sorted(command)}"}
+
+    @property
+    def running(self) -> bool:
+        return self.run_task is not None and not self.run_task.done()
+
+    def cancel(self) -> None:
+        """Cancel a run: its playback stops the arm on the way out."""
+        if self.running:
+            self.run_task.cancel()
+
+    async def _goal(self, goal: dict):
+        obstacles = self.config.get("obstacles", [])
+        if "vision" not in goal:
+            pose, _ = await self.state.goal_pose(goal)
+            return pose, await self.state.owner(goal.get("frame", "world"), obstacles), {"source": "pose"}
+        if goal["vision"] not in self.config.get("vision", []):
+            raise SkillError(f"vision service {goal['vision']} isn't in this service's config")
+        frame = goal.get("frame", "world")
+        near_pose, _ = await self.state.goal_pose({"pose": {**goal.get("near", {}), "o_z": 1}, "frame": frame})
+        rot = await self.state.frame_rotation(frame)
+        front = None
+        if "front" in goal:  # e.g. "+x": the goal frame's axis pointing out of the object's face
+            f = str(goal["front"])
+            if len(f) != 2 or f[0] not in "+-" or f[1] not in "xyz":
+                raise SkillError(f"goal front must be one of +x -x +y -y +z -z, not {f!r}")
+            front = rot[:, "xyz".index(f[1])] * (1.0 if f[0] == "+" else -1.0)
+        objects = await self.state.vision_objects(goal["vision"], goal["camera"])
+        centre, dist = goal_mod.pick(objects, goal["label"], near_pose[1], float(goal.get("within_mm", 100)), front)
+        found = {"source": "vision", "pose": [round(float(v), 1) for v in centre], "distance_mm": round(float(dist), 1)}
+        return (rot, centre), await self.state.owner(frame, obstacles), found
+
+    async def _go(self, req: Mapping[str, Any], move: bool) -> dict:
+        try:
+            skill = self.skills.get(req.get("skill"))
+            if skill is None:
+                raise SkillError(f"unknown skill {req.get('skill')!r}; have {sorted(self.skills)}")
+            params = resolve_params(skill, req.get("params", {}))
+            goal, owner, found = await self._goal(req.get("goal", {}))
+            chain, q0 = await self.state.chain(), await self.state.joints()
+            scene = await self.state.obstacles(self.config.get("obstacles", []), self.config.get("floor_z_mm", 0))
+            tool = self.config["tool"]
+            scene.gripper_length_mm, scene.gripper_radius_mm = float(tool["length_mm"]), float(tool["radius_mm"])
+            scene.skip_links = tuple(self.config.get("skip_links", ("base_link", "shoulder_link")))
+            p = await asyncio.to_thread(plan, chain, q0, skill, params, goal, scene, owner, self.limits())
+        except (SkillError, goal_mod.GoalError, KeyError) as e:
+            return {"ok": False, "error": str(e)}
+        out = {**p.summary(), "goal": found}
+        if not move or not p.ok:
+            return out
+        try:
+            played = await play(p, self.arm, self.gripper, float(self.config.get("playback", {}).get("waypoint_ms", 20)))
+        except asyncio.CancelledError:
+            await self.arm.stop()
+            raise
+        except PlaybackError as e:  # any failure mid-run stops the arm; the gripper stays as it is
+            await self.arm.stop()
+            return {**out, "ok": False, "error": str(e), "segments": e.segments}
+        return {**out, **played}
+
+
+class DmpSkills(Generic, EasyResource):
+    MODEL: ClassVar[Model] = Model(ModelFamily("viam-labs", "motion-skills"), "dmp")
+
+    @classmethod
+    def validate_config(cls, config: ComponentConfig) -> tuple[Sequence[str], Sequence[str]]:
+        a = struct_to_dict(config.attributes)
+        if not a.get("arm"):
+            raise ValueError("arm is required")
+        if "tool" not in a or not {"length_mm", "radius_mm"} <= set(a["tool"]):
+            raise ValueError("tool needs length_mm and radius_mm")
+        skills = {name: load(path) for name, path in a.get("skills", {}).items()}  # fails the config on a bad file
+        if any(s.needs_gripper for s in skills.values()) and not a.get("gripper"):
+            raise ValueError("a configured skill has gripper segments: gripper is required")
+        deps = [a["arm"]] + ([a["gripper"]] if a.get("gripper") else []) + list(a.get("vision", []))
+        return deps, []
+
+    def reconfigure(self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]) -> None:
+        a = struct_to_dict(config.attributes)
+        old = getattr(self, "runner", None)
+        if old is not None:
+            old.cancel()  # a reconfigure mid-run stops the run rather than orphaning it
+        deps = {r.name: res for r, res in dependencies.items()}
+        arm = deps[a["arm"]]
+        gripper = deps.get(a.get("gripper", ""))
+        self.runner = Runner(a.get("skills", {}), MachineState(arm, a["arm"]), arm, gripper, a)
+
+    async def do_command(self, command: Mapping[str, Any], *, timeout: float | None = None, **kwargs) -> Mapping[str, Any]:
+        return await self.runner.do(command)

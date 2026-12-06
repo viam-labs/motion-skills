@@ -1,0 +1,207 @@
+# tests/test_service.py
+import asyncio
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from motion_skills.kinematics import Box, Chain, Scene
+from motion_skills.service import Runner
+
+ROOT = Path(__file__).resolve().parents[1]
+UR5E = json.loads((ROOT / "tests" / "fixtures" / "ur5e_kinematics.json").read_text())
+READY = np.radians([-180.0, -90.0, 90.0, -90.0, -90.0, 0.0])
+REF = np.load(ROOT / "tests" / "fixtures" / "reference_paths.npz")
+
+
+class FakeState:
+    """What service.MachineState provides, in the base frame."""
+
+    def __init__(self, scene=None, objects=()):
+        self.scene, self.objects = scene or Scene([]), list(objects)
+
+    async def chain(self):
+        return Chain(UR5E)
+
+    async def joints(self):
+        return READY.copy()
+
+    async def goal_pose(self, goal):  # (R, p) base frame, owner
+        return (np.eye(3), REF["wipe/goal_p"]), goal.get("frame")
+
+    async def owner(self, frame, obstacles):
+        return None if frame == "world" else frame
+
+    async def frame_rotation(self, frame):
+        return np.eye(3)
+
+    async def obstacles(self, names, floor_z_mm):
+        return self.scene
+
+    async def vision_objects(self, vision, camera):
+        return self.objects
+
+
+from tests.test_playback import FakeArm, FakeGripper  # noqa: E402
+
+
+def runner(state=None, gripper=None):
+    return Runner(
+        skills={"wipe_patch": str(ROOT / "skills" / "wipe_patch.json")},
+        state=state or FakeState(), arm=FakeArm(), gripper=gripper or FakeGripper([0.02]),
+        config={"min_clearance_mm": 10, "tool": {"length_mm": 20, "radius_mm": 50},
+                "playback": {"waypoint_ms": 20, "max_joint_deg_s": 60}, "vision": ["finder"]},
+    )
+
+
+GOAL = {"pose": {"x": 0, "y": 0, "z": 0, "o_z": 1}, "frame": "table"}
+
+
+async def test_skills_lists_params():
+    out = await runner().do({"skills": {}})
+    assert out["wipe_patch"]["params"]["w_mm"]["max"] == 400
+
+
+async def test_plan_never_moves():
+    r = runner()
+    out = await r.do({"plan": {"skill": "wipe_patch", "goal": GOAL, "params": {"w_mm": 300}}})
+    assert out["ok"], out
+    assert r.arm.calls == [] and r.gripper.calls == []
+
+
+async def test_run_plays_in_order():
+    r = runner()
+    out = await r.do({"run": {"skill": "wipe_patch", "goal": GOAL, "params": {"w_mm": 300}}})
+    assert out["ok"], out
+    assert r.gripper.calls == ["grab", "open"]
+    assert [m["segments"] for m in out["moves"]] == [["approach", "press", "wipe"]]
+
+
+async def test_run_refuses_on_a_failed_check():
+    table = Box("table/top", REF["wipe/goal_p"] + [-100, -300, -200], REF["wipe/goal_p"] + [500, 300, 0])
+    r = runner(FakeState(Scene([table], gripper_length_mm=20, gripper_radius_mm=50)))
+    out = await r.do({"run": {"skill": "wipe_patch", "goal": {**GOAL, "frame": "world"}, "params": {}}})
+    assert not out["ok"] and out["failed"][0]["check"] == "clearance"
+    assert r.arm.calls == [] and r.gripper.calls == []
+
+
+async def test_bad_params_rejected():
+    out = await runner().do({"plan": {"skill": "wipe_patch", "goal": GOAL, "params": {"w_mm": 900}}})
+    assert not out["ok"] and "w_mm" in out["error"]
+
+
+async def test_second_run_rejected_and_stop_cancels():
+    r = runner()
+    slow = asyncio.Event()
+
+    async def blocked(*a, **k):
+        await slow.wait()
+
+    r.arm.move_through_joint_positions = blocked
+    first = asyncio.create_task(r.do({"run": {"skill": "wipe_patch", "goal": GOAL, "params": {}}}))
+    await asyncio.sleep(0.5)  # planning finishes, playback blocks
+    second = await r.do({"run": {"skill": "wipe_patch", "goal": GOAL, "params": {}}})
+    assert "in progress" in second["error"]
+    await r.do({"stop": {}})
+    out = await first
+    assert not out["ok"] and "stopped" in out["error"]
+    assert ("stop",) in r.arm.calls
+
+
+async def test_visual_goal_uses_the_found_object():
+    p = REF["wipe/goal_p"]
+    state = FakeState(objects=[("handle", np.array([p + [5.0, 0, 0]])), ("handle", np.array([p + [0, 0, 300.0]]))])
+
+    async def goal_pose(goal):  # near is given in the table frame, which the fake puts at the base origin
+        q = goal["pose"]
+        return (np.eye(3), np.array([q["x"], q["y"], q["z"]])), goal.get("frame")
+
+    state.goal_pose = goal_pose
+    r = runner(state)
+    out = await r.do({"plan": {"skill": "wipe_patch", "params": {},
+                               "goal": {"vision": "finder", "camera": "cam", "label": "handle", "frame": "table",
+                                        "near": {"x": p[0], "y": p[1], "z": p[2]}, "within_mm": 50, "front": "+x"}}})
+    assert out["goal"]["source"] == "vision" and abs(out["goal"]["distance_mm"] - 5.0) < 1e-6
+
+
+async def test_visual_goal_bad_front_rejected():
+    out = await runner().do({"plan": {"skill": "wipe_patch", "params": {},
+                                      "goal": {"vision": "finder", "camera": "c", "label": "x", "frame": "table",
+                                               "near": {}, "front": "up"}}})
+    assert not out["ok"] and "front" in out["error"]
+
+
+# --- MachineState with a fake parent connection
+
+from types import SimpleNamespace
+
+from viam.proto.common import Geometry, GeometriesInFrame, Mesh, PoseInFrame, Pose, RectangularPrism, Vector3
+
+from motion_skills import service as svc_mod
+from motion_skills.skill import SkillError
+
+
+class FakeParent:
+    """Every frame is the base frame shifted 100 mm along x."""
+
+    def __init__(self, geometries):
+        self.geometries = geometries
+        self.resource_names = [SimpleNamespace(name="cab", type="component")]
+
+    async def refresh(self):
+        pass
+
+    def get_component(self, name):
+        geoms = self.geometries
+
+        class Comp:
+            async def get_geometries(self):
+                return geoms
+
+        return Comp()
+
+    async def transform_pose(self, query, destination):
+        p = query.pose
+        return PoseInFrame(reference_frame=destination,
+                           pose=Pose(x=p.x + 100, y=p.y, z=p.z, o_x=p.o_x, o_y=p.o_y, o_z=p.o_z, theta=p.theta))
+
+
+def state_with(monkeypatch, geometries):
+    monkeypatch.setattr(svc_mod, "MODULE", SimpleNamespace(parent=FakeParent(geometries)))
+    return svc_mod.MachineState(arm=None, arm_name="arm")
+
+
+async def test_obstacles_box_in_base_frame(monkeypatch):
+    box = Geometry(center=Pose(z=50, o_z=1), box=RectangularPrism(dims_mm=Vector3(x=200, y=100, z=20)), label="top")
+    scene = await state_with(monkeypatch, [box]).obstacles(["cab"], None)
+    b = scene.boxes[0]
+    assert b.name == "cab/top" and np.allclose(b.p, [100, 0, 50]) and np.allclose(b.hi, [100, 50, 10])
+
+
+async def test_mesh_obstacle_rejected(monkeypatch):
+    mesh = Geometry(center=Pose(o_z=1), mesh=Mesh(content_type="ply", mesh=b""), label="hull")
+    with pytest.raises(SkillError, match="mesh"):
+        await state_with(monkeypatch, [mesh]).obstacles(["cab"], None)
+
+
+async def test_vision_objects_converted_from_camera_frame(monkeypatch):
+    st = state_with(monkeypatch, [])
+    pcd = (b"VERSION .7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH 1\nHEIGHT 1\n"
+           b"VIEWPOINT 0 0 0 1 0 0 0\nPOINTS 1\nDATA ascii\n0 0 0.01\n")  # metres, camera frame
+    obj = SimpleNamespace(point_cloud=pcd, geometries=GeometriesInFrame(reference_frame="cam", geometries=[
+        Geometry(center=Pose(z=10, o_z=1), box=RectangularPrism(dims_mm=Vector3(x=1, y=1, z=1)), label="handle")]))
+
+    class FakeVision:
+        async def get_object_point_clouds(self, camera):
+            return [obj]
+
+    monkeypatch.setattr(svc_mod.VisionClient, "from_robot", staticmethod(lambda robot, name: FakeVision()))
+    [(label, pts)] = await st.vision_objects("finder", "cam")
+    assert label == "handle" and np.allclose(pts, [[100, 0, 10]])  # mm, base frame
+
+
+async def test_visual_goal_unknown_vision_rejected():
+    out = await runner().do({"plan": {"skill": "wipe_patch", "params": {},
+                                      "goal": {"vision": "other", "camera": "c", "label": "x", "frame": "table", "near": {}}}})
+    assert not out["ok"] and "other" in out["error"]

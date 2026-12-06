@@ -1,0 +1,5 @@
+{"module_id": "viam-labs:motion-skills", "visibility": "private",
+ "url": "", "description": "Run DMP skills on an arm",
+ "models": [{"model": "viam-labs:motion-skills:dmp", "api": "rdk:service:generic",
+             "short_description": "Plan, check and play DMP skills with pose or visual goals"}],
+ "entrypoint": "run.sh"}
