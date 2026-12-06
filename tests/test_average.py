@@ -1,12 +1,15 @@
 import json
 
 import numpy as np
+import pytest
 import pytransform3d.rotations as pr
 
-from tests.demos import ROOT, move, npz, samples
-from motion_skills.dmp import DT, fit_position
-from motion_skills.fit import Demo, combine, fit_demos, fit_skill, ov_mean, prepare, quat_mean, stretch_rows
-from motion_skills.kinematics import matrix_to_ov
+from tests.demos import ROOT, npz, rescale_phase, samples
+from motion_skills.dmp import DT, fit_position, rollout
+from motion_skills.fit import (Demo, FitError, combine, fit_demos, fit_skill, ov_mean, path_err, prepare, quat_mean,
+                               stretch_rows)
+from motion_skills.plan import place
+from motion_skills.skill import from_dict
 
 DRAWER = json.loads((ROOT / "skills" / "drawer_open.json").read_text())
 
@@ -84,8 +87,6 @@ def test_same_path_at_two_durations_gives_the_same_weights():
     p = np.column_stack([np.sin(t) * 100, t * 50, np.zeros_like(t)])
     slow_t = np.arange(0, 3.0 + 1e-9, DT)
     slow_p = np.column_stack([np.sin(slow_t / 1.5) * 100, slow_t / 1.5 * 50, np.zeros_like(slow_t)])
-    from motion_skills.dmp import rollout
-    from motion_skills.fit import stretch_rows
     y1, _ = rollout(fit_position(t, p, [0, 0, 1, 0], 20))
     y2, _ = rollout(fit_position(slow_t, slow_p, [0, 0, 1, 0], 20))
     pad = lambda y: np.column_stack([y, np.tile([0.0, 0.0, 1.0, 0.0], (len(y), 1))])  # stretch_rows wants pose rows
@@ -105,3 +106,46 @@ def test_report_lists_per_demo_errors_and_goal_frame_spread():
 def test_prepare_then_combine_is_fit_demos():
     d = drawer_demo()
     assert combine(DRAWER, [prepare(DRAWER, d)], "d", ["a"]) == fit_demos(DRAWER, [d], "d")
+
+
+WIPE = json.loads((ROOT / "skills" / "wipe_patch.json").read_text())
+REF = np.load(ROOT / "tests" / "fixtures" / "reference_paths.npz")
+WIPE_GOAL = (np.eye(3), REF["wipe/goal_p"])
+WIPE_PHASE = 2  # approach 0, press 1, wipe 2
+
+
+def wipe_demo(seq, w=200.0, h=200.0):
+    ss = samples(npz("wipe"))
+    if (w, h) != (200.0, 200.0):
+        ss = rescale_phase(ss, WIPE_PHASE, WIPE_GOAL, w / 200.0, h / 200.0)
+    return Demo(ss, WIPE_GOAL, {"w_mm": w, "h_mm": h}, seq)
+
+
+def test_an_off_size_wipe_normalises_to_likes_demo_patch():
+    base, _ = fit_demos(WIPE, [wipe_demo("a")], "w")
+    big, _ = fit_demos(WIPE, [wipe_demo("b", 300.0, 200.0)], "w")
+    b, g = segs(base)["wipe"]["fit"], segs(big)["wipe"]["fit"]
+    assert path_err(rollout(g)[0], rollout(b)[0]) < 1.0  # the wipe weights are ill-conditioned: compare paths
+    assert abs(g["duration_s"] - b["duration_s"]) < 0.05  # keep_speed: back to the demo size's duration
+    assert big["params"] == WIPE["params"]
+
+
+def test_an_off_size_wipe_plays_its_recorded_path():
+    rec = rescale_phase(samples(npz("wipe")), WIPE_PHASE, WIPE_GOAL, 1.5, 1.0)
+    skill, _ = fit_demos(WIPE, [Demo(rec, WIPE_GOAL, {"w_mm": 300.0, "h_mm": 200.0}, "b")], "w")
+    start = (REF["wipe/200x200/approach_R"][0], REF["wipe/200x200/approach"][0])
+    played = {x.name: x for x in place(from_dict(skill), {"w_mm": 300, "h_mm": 200}, WIPE_GOAL, start)
+              if x.kind == "arm"}["wipe"].p
+    recorded = np.array([[s["x"], s["y"], s["z"]] for s in rec if s["phase"] == WIPE_PHASE])
+    flat = lambda y: np.column_stack([y[:, :2], np.zeros(len(y))])  # pressed z comes from like
+    assert path_err(flat(played), flat(recorded)) < 2.0
+
+
+def test_wipes_of_different_sizes_average():
+    skill, report = fit_demos(WIPE, [wipe_demo("a"), wipe_demo("b", 300.0, 200.0), wipe_demo("c", 120.0, 120.0)], "w")
+    assert {e["name"]: e for e in report}["wipe"]["spread_mm"] < 3.0
+
+
+def test_a_param_out_of_range_is_an_error():
+    with pytest.raises(FitError, match="outside"):
+        prepare(WIPE, wipe_demo("a", 500.0, 200.0))

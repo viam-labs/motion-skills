@@ -210,11 +210,27 @@ def _check_params(like: dict, params: dict) -> None:
             raise FitError(f"unknown param {k!r} (the layout has {', '.join(like.get('params', {})) or 'none'})")
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not np.isfinite(v):
             raise FitError(f"param {k!r} must be a finite number, got {v!r}")
+        lo, hi = like["params"][k]["min"], like["params"][k]["max"]
+        if not lo <= v <= hi:
+            raise FitError(f"param {k!r} = {v} is outside {lo}..{hi}")
 
 
 def _normalise(ls: dict, like: dict, params: dict, pgf: np.ndarray, t: np.ndarray):
-    """Task 4 fills this in. Until then: no scaling."""
-    return pgf, t
+    """A scaled segment drawn at the demonstration's params -> drawn at like's demo params (the inverse of the
+    planner's _scale, which plays at param / demo), about the goal origin. keep_speed: the duration scales by
+    the path-length ratio, as the planner sets it."""
+    scale = ls.get("scale") or {}
+    if not scale:
+        return pgf, t
+    out = pgf.copy()
+    for axis, pname in scale.items():
+        demo_v = float(like["params"][pname]["demo"])
+        out[:, "xyz".index(axis)] *= demo_v / float(params.get(pname, demo_v))
+    if ls.get("keep_speed"):
+        l0, l1 = path_length(pgf), path_length(out)
+        if l0 > 0:
+            t = t * (l1 / l0)
+    return out, t
 
 
 def prepare(like: dict, demo: Demo) -> dict[str, Part]:
