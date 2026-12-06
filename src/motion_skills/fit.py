@@ -119,6 +119,11 @@ def _err_mm(fit: dict, p: np.ndarray) -> float:
 def fit_skill(like: dict, samples: list[dict], goal, params: dict, name: str, sequence: str):
     """like: the layout skill as its JSON dict. goal: the demonstration goal's (R, p), base frame.
     Returns (skill dict, per-segment report)."""
+    for k, v in params.items():
+        if k not in like.get("params", {}):
+            raise FitError(f"unknown param {k!r} (the layout has {', '.join(like.get('params', {})) or 'none'})")
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not np.isfinite(v):
+            raise FitError(f"param {k!r} must be a finite number, got {v!r}")
     motion = [s for s in like["segments"] if s["kind"] != "gripper"]
     try:
         phases = iter(split(samples, len(motion)))
@@ -132,13 +137,17 @@ def fit_skill(like: dict, samples: list[dict], goal, params: dict, name: str, se
             segs.append(seg)
             continue
         ph = next(phases)
-        t, p, r = resample(ph)
+        try:
+            t, p, r = resample(ph)
+        except FitError as e:
+            raise FitError(f"{ls['name']}: {e}") from None
         press = float((ls.get("contact") or {}).get("press_mm", 0.0))
         entry = {"name": ls["name"], "kind": ls["kind"], "samples": len(ph)}
         if ls["kind"] == "replay":
             if not press:  # a pressed replay keeps like's analytic descent (the spec, Fitting step 6)
                 seg["poses"] = rows(p, r, goal)
         elif ls.get("frame", "goal") == "world":
+            # the fit's start and end are the recorded ones; plan pins both ends at play time
             seg["fit"] = fit_cartesian(t, p, r, int(ls["fit"]["n_weights"]))
             entry["fit_error_mm"] = _err_mm(seg["fit"], p)  # rollout handles cartesian fits and returns mm
         else:

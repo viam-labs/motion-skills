@@ -39,7 +39,18 @@ def test_drawer_fit_reproduces_drawer_open():
             assert path_err(a[ph].p, b[ph].p) < 1.0, (key, ph)
 
 
-def test_wipe_fit_reproduces_wipe_patch():
+def test_drawer_fit_follows_the_recording():
+    rec = np.load(ROOT / "tests" / "fixtures" / "recorded_drawer.npz")
+    like = json.loads((ROOT / "skills" / "drawer_open.json").read_text())
+    goal = (rec["goal_R"], rec["goal_p"])
+    base, _ = fit_skill(like, samples(rec), goal, {}, "d", "seq")
+    moved = [{**s, "x": s["x"] + 10} for s in samples(rec)]
+    shifted, _ = fit_skill(like, moved, goal, {}, "d", "seq")
+    d = np.array(shifted["segments"][1]["poses"])[:, :3] - np.array(base["segments"][1]["poses"])[:, :3]
+    assert np.allclose(d, rec["goal_R"].T @ [10, 0, 0], atol=1e-6)
+
+
+def test_wipe_fit_reproduces_wipe_patch_reproduces_wipe_patch():
     rec = np.load(ROOT / "tests" / "fixtures" / "recorded_wipe.npz")
     like = json.loads((ROOT / "skills" / "wipe_patch.json").read_text())
     goal = (np.eye(3), REF["wipe/goal_p"])
@@ -48,6 +59,11 @@ def test_wipe_fit_reproduces_wipe_patch():
     ref = {s["name"]: s for s in like["segments"]}
     assert got["press"]["poses"] == ref["press"]["poses"]
     assert got["wipe"]["fit"]["start"][2] == ref["wipe"]["fit"]["start"][2]
+    assert got["wipe"]["fit"]["weights"] != ref["wipe"]["fit"]["weights"]  # refitted, not copied
+    moved = [{**s, "x": s["x"] + 10} if s["phase"] == 2 else s for s in samples(rec)]
+    shifted, _ = fit_skill(like, moved, goal, {"w_mm": 200, "h_mm": 200}, "wipe_rec", "seq")
+    sw = {s["name"]: s for s in shifted["segments"]}["wipe"]["fit"]
+    assert abs(sw["start"][0] - got["wipe"]["fit"]["start"][0] - 10) < 1e-6
     yw, _ = rollout(got["wipe"]["fit"])
     rw, _ = rollout(ref["wipe"]["fit"])
     flat = lambda y: np.column_stack([y[:, :2], np.zeros(len(y))])
