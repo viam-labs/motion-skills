@@ -7,7 +7,8 @@ import numpy as np
 import pytest
 
 from motion_skills.kinematics import Box, Chain, Scene
-from motion_skills.service import Runner
+from motion_skills.cloud import Recording
+from motion_skills.service import DmpSkills, Runner
 
 ROOT = Path(__file__).resolve().parents[1]
 UR5E = json.loads((ROOT / "tests" / "fixtures" / "ur5e_kinematics.json").read_text())
@@ -49,14 +50,14 @@ class FakeState:
 from tests.test_playback import FakeArm, FakeGripper  # noqa: E402
 
 
-def runner(state=None, gripper=None, gripper_name=None, **config):
+def runner(state=None, gripper=None, gripper_name=None, skills_dir=None, reader=None, **config):
     cfg = {"min_clearance_mm": 10, "tool": {"length_mm": 20, "radius_mm": 50},
            "playback": {"waypoint_ms": 20, "max_joint_deg_s": 60}, "vision": ["finder"], "gripper": gripper_name, **config}
     cfg = {k: v for k, v in cfg.items() if v is not None}
     return Runner(
         skills={"wipe_patch": str(ROOT / "skills" / "wipe_patch.json")},
         state=state or FakeState(), arm=FakeArm(), gripper=gripper or FakeGripper([0.02]),
-        config=cfg,
+        config=cfg, skills_dir=skills_dir, reader=reader,
     )
 
 
@@ -435,3 +436,84 @@ async def test_find_errors_come_back_as_results():
     assert not out["ok"] and out["failed"][0]["check"] == "goal" and out["failed"][0]["detail"] == out["error"]
     out = await runner().do({"find": {"goal": GOAL}})
     assert not out["ok"] and out["error"] == "find needs a vision goal"
+
+
+class FakeReader:
+    def __init__(self, extra_s=0.0):
+        from tests.test_fit_roundtrip import samples
+        self.samples = samples(np.load(ROOT / "tests" / "fixtures" / "recorded_wipe.npz"))
+        self.end_s = self.samples[-1]["t"] + extra_s
+
+    async def read(self, sequence_id, recorder):
+        return Recording(start_s=0.0, end_s=self.end_s, samples=self.samples)
+
+
+FIT = {"skill": "wipe_rec", "like": "wipe_patch", "sequence": "seq", "goal": GOAL, "params": {"w_mm": 200, "h_mm": 200}}
+
+
+def fitter(tmp_path, reader="default", **kw):
+    return runner(skills_dir=tmp_path, reader=FakeReader() if reader == "default" else reader, recorder="recorder", **kw)
+
+
+async def test_fit_writes_a_skill_that_plans(tmp_path):
+    r = fitter(tmp_path)
+    out = await r.do({"fit": FIT})
+    assert out["ok"] and len(out["segments"]) == 3, out
+    assert (tmp_path / "wipe_rec.json").exists()
+    out = await r.do({"plan": {"skill": "wipe_rec", "goal": GOAL, "params": {"w_mm": 200, "h_mm": 200}}})
+    assert out["ok"], out
+
+
+async def test_fitted_skills_reload_with_source(tmp_path):
+    await fitter(tmp_path).do({"fit": FIT})
+    out = await fitter(tmp_path).do({"skills": {}})
+    assert out["wipe_rec"]["source"] == "fitted" and out["wipe_patch"]["source"] == "config"
+
+
+async def test_fit_name_clashes(tmp_path):
+    r = fitter(tmp_path)
+    assert "configured skill" in (await r.do({"fit": {**FIT, "skill": "wipe_patch"}}))["error"]
+    assert (await r.do({"fit": FIT}))["ok"]
+    assert "exists" in (await r.do({"fit": FIT}))["error"]
+    assert (await r.do({"fit": {**FIT, "overwrite": True}}))["ok"]
+
+
+async def test_fit_waits_for_sync(tmp_path):
+    out = await fitter(tmp_path, FakeReader(extra_s=5)).do({"fit": FIT})
+    assert not out["ok"] and "hasn't synced yet" in out["error"]
+
+
+async def test_bad_fitted_file_is_skipped(tmp_path):
+    (tmp_path / "bad.json").write_text("{nope")
+    assert "wipe_patch" in await fitter(tmp_path).do({"skills": {}})
+
+
+async def test_export(tmp_path):
+    r = fitter(tmp_path)
+    await r.do({"fit": FIT})
+    assert await r.do({"export": "wipe_rec"}) == json.loads((tmp_path / "wipe_rec.json").read_text())
+    assert not (await r.do({"export": "nope"}))["ok"]
+
+
+@pytest.mark.parametrize("req,reader", [
+    ({"goal": {"vision": "finder", "camera": "c", "label": "x"}}, "default"),
+    ({"skill": "../x"}, "default"),
+    ({"like": "missing"}, "default"),
+    ({}, None),
+])
+async def test_fit_errors_come_back_as_results(tmp_path, req, reader):
+    out = await fitter(tmp_path, reader).do({"fit": {**FIT, **req}})
+    assert out["ok"] is False and out["error"]
+
+
+def test_validate_config_recorder():
+    from viam.proto.app.robot import ComponentConfig
+
+    def cfg(**a):
+        c = ComponentConfig()
+        c.attributes.update({"arm": "arm", **a})
+        return c
+
+    assert DmpSkills.validate_config(cfg(recorder="recorder"))[0] == ["arm"]
+    with pytest.raises(ValueError):
+        DmpSkills.validate_config(cfg(recorder=3))

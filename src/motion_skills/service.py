@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import os
+import re
+from pathlib import Path
 from typing import Any, ClassVar, Mapping, Sequence
 
 import numpy as np
@@ -21,10 +24,12 @@ from viam.services.vision import VisionClient
 from viam.utils import struct_to_dict
 
 from . import goal as goal_mod
+from .cloud import SequenceReader
+from .fit import FitError, check_synced, fit_skill
 from .kinematics import Box, CapsuleObstacle, Chain, Scene, ov_to_matrix
 from .plan import Limits, plan
 from .playback import PlaybackError, play
-from .skill import SkillError, describe, load, resolve_params
+from .skill import SkillError, describe, from_dict, load, resolve_params
 from .tool import capsules_from_geometries
 
 LOGGER = getLogger(__name__)
@@ -135,8 +140,24 @@ class MachineState:
 class Runner:
     """Everything but Viam registration: testable with fakes."""
 
-    def __init__(self, skills: Mapping[str, str], state, arm, gripper, config: Mapping[str, Any]):
+    def __init__(self, skills: Mapping[str, str], state, arm, gripper, config: Mapping[str, Any],
+                 skills_dir: Path | None = None, reader=None):
         self.skills = {name: load(path) for name, path in skills.items()}
+        self.raw = {name: json.loads(Path(path).read_text()) for name, path in skills.items()}
+        self.source = {name: "config" for name in skills}
+        self.skills_dir, self.reader = skills_dir, reader
+        for f in sorted(skills_dir.glob("*.json")) if skills_dir and skills_dir.is_dir() else []:
+            try:
+                raw = json.loads(f.read_text())
+                skill = load(f)
+                if raw.get("name") != f.stem:
+                    raise SkillError(f"name {raw.get('name')!r} doesn't match the file name")
+                if f.stem in self.skills:
+                    raise SkillError("clashes with a configured skill")
+            except Exception as e:
+                LOGGER.warning("skipping fitted skill %s: %s", f, e)
+                continue
+            self.skills[f.stem], self.raw[f.stem], self.source[f.stem] = skill, raw, "fitted"
         self.state, self.arm, self.gripper, self.config = state, arm, gripper, config
         self.run_task: asyncio.Task | None = None  # only runs: a plan never replaces it
 
@@ -147,7 +168,12 @@ class Runner:
 
     async def do(self, command: Mapping[str, Any]) -> dict:
         if "skills" in command:
-            return {name: describe(s) for name, s in self.skills.items()}
+            return {name: {**describe(s), "source": self.source[name]} for name, s in self.skills.items()}
+        if "export" in command:
+            raw = self.raw.get(command["export"])
+            return raw if raw is not None else {"ok": False, "error": f"no skill {command['export']}"}
+        if "fit" in command:
+            return await self._fit(command["fit"])
         if "stop" in command:
             self.cancel()
             try:
@@ -232,6 +258,38 @@ class Runner:
         except Exception as e:
             return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
+    async def _fit(self, req: Mapping[str, Any]) -> dict:
+        try:
+            if self.reader is None or self.skills_dir is None:
+                raise FitError("fit needs the module data directory and cloud credentials")
+            name, like = req.get("skill"), req.get("like")
+            if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+                raise FitError(f"skill name must match [A-Za-z0-9_-]{{1,64}}, not {name!r}")
+            if like not in self.raw:
+                raise FitError(f"unknown like {like!r}; have {sorted(self.raw)}")
+            if self.source.get(name) == "config":
+                raise FitError(f"{name} is a configured skill")
+            if name in self.skills and not req.get("overwrite"):
+                raise FitError(f"{name} exists: pass overwrite")
+            goal = req.get("goal", {})
+            if "pose" not in goal:
+                raise FitError("fit takes a pose goal")
+            if not self.config.get("recorder"):
+                raise FitError("fit needs recorder in the service config")
+            rec = await self.reader.read(req.get("sequence"), self.config["recorder"])
+            check_synced(rec.samples, rec.end_s - rec.start_s)
+            goal, _ = await self.state.goal_pose(goal)
+            skill, report = fit_skill(self.raw[like], rec.samples, goal, req.get("params", {}), name, req.get("sequence"))
+            self.skills_dir.mkdir(parents=True, exist_ok=True)
+            path = self.skills_dir / f"{name}.json"
+            path.write_text(json.dumps(skill, indent=1))
+            self.skills[name], self.raw[name], self.source[name] = from_dict(skill), skill, "fitted"
+            return {"ok": True, "skill": name, "path": str(path), "segments": report}
+        except (FitError, SkillError) as e:
+            return {"ok": False, "error": str(e)}
+        except Exception as e:
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
     async def _go(self, req: Mapping[str, Any], move: bool) -> dict:
         try:
             if "skill" not in req:
@@ -307,6 +365,8 @@ class DmpSkills(Generic, EasyResource):
         for key in ("skills", "tool", "playback"):
             if not isinstance(a.get(key, {}), dict):
                 raise ValueError(f"{key} must be an object")
+        if not isinstance(a.get("recorder", ""), str):
+            raise ValueError("recorder must be a string")
         for key in ("vision", "obstacles"):
             v = a.get(key, [])
             if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
@@ -333,7 +393,11 @@ class DmpSkills(Generic, EasyResource):
         deps = {r.name: res for r, res in dependencies.items()}
         arm = deps[a["arm"]]
         gripper = deps.get(a.get("gripper", ""))
-        self.runner = Runner(a.get("skills", {}), MachineState(arm, a["arm"]), arm, gripper, a)
+        data = os.environ.get("VIAM_MODULE_DATA")
+        creds = [os.environ.get(k) for k in ("VIAM_API_KEY", "VIAM_API_KEY_ID", "VIAM_MACHINE_PART_ID", "VIAM_PRIMARY_ORG_ID")]
+        self.runner = Runner(a.get("skills", {}), MachineState(arm, a["arm"]), arm, gripper, a,
+                             skills_dir=Path(data) / "skills" if data else None,
+                             reader=SequenceReader(*creds) if all(creds) else None)
 
     async def do_command(self, command: Mapping[str, Any], *, timeout: float | None = None, **kwargs) -> Mapping[str, Any]:
         return await self.runner.do(command)
