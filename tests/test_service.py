@@ -386,6 +386,21 @@ async def test_visual_goal_offset_is_passed_through():
     assert abs(out["goal"]["distance_mm"]) < 1e-6 and np.isclose(out["goal"]["pose"]["x"], p[0], atol=0.1)
 
 
+async def test_visual_goal_offset_turns_with_the_goal_frame():
+    p = REF["wipe/goal_p"]
+    turn = np.array([[0.0, -1, 0], [1, 0, 0], [0, 0, 1]])  # the goal frame's x is base y
+    state = FakeState(objects=[("handle", np.array([p + [0, 8.0, 0]]))])
+
+    async def frame_rotation(frame):
+        return turn
+
+    state.frame_rotation = frame_rotation
+    goal = {"vision": "finder", "camera": "cam", "label": "handle", "frame": "table",
+            "near": {}, "within_mm": 50, "offset": {"x": -8}}
+    out = await runner(state).do({"plan": {"skill": "wipe_patch", "params": {}, "goal": goal}})
+    assert abs(out["goal"]["distance_mm"]) < 1e-6
+
+
 @pytest.mark.parametrize("bad", [{"w": 1}, {"z": "a"}, {"x": float("nan")}, [1, 2, 3]])
 async def test_bad_visual_goal_offset_comes_back_as_a_result(bad):
     out = await runner(FakeState(objects=[])).do({"find": {"goal": {**VISION, "offset": bad}}})
