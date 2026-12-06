@@ -3,7 +3,7 @@ import sys
 import tarfile
 from pathlib import Path
 
-from tests.demos import ROOT, npz, samples, write_tabular
+from tests.demos import ROOT, goal_row, npz, samples, write_tabular
 
 
 def build(tmp_path) -> Path:
@@ -13,7 +13,7 @@ def build(tmp_path) -> Path:
         names = set(t.getnames())
         t.extractall(tmp_path / "pkg", filter="data")
     for need in ("./setup.py", "./model/training.py", "./model/skills/drawer_open.json",
-                 "./motion_skills/fit.py", "./motion_skills/kinematics.py"):
+                 "./motion_skills/fit.py", "./motion_skills/dataset.py", "./motion_skills/kinematics.py"):
         assert need in names, need
     assert not any(n.endswith(("service.py", "recorder.py", "cloud.py")) for n in names)
     return tmp_path / "pkg"
@@ -27,7 +27,7 @@ def test_package_imports_without_viam(tmp_path):
 
 def test_package_runs_as_a_module(tmp_path):
     pkg = build(tmp_path)
-    tab = write_tabular(tmp_path / "tabular.parquet", [("s1", samples(npz("drawer")), {})])
+    tab = write_tabular(tmp_path / "tabular.parquet", [(i, samples(npz("drawer")), goal_row((npz("drawer")["goal_R"], npz("drawer")["goal_p"]))) for i in ("s1", "s2")])
     out = tmp_path / "out"
     subprocess.run([sys.executable, "-m", "model.training", f"--tabular_data_file={tab}",
                     f"--model_output_directory={out}", "--like='drawer_open'", "--skill=d1"],

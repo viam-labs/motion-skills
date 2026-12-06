@@ -1,21 +1,27 @@
-"""Custom training job: python3 -m model.training. Spike version: read the tabular Parquet, log its shape,
-write the like skill unchanged. Task 6 replaces the body with the averaging pipeline."""
+"""Custom training job: python3 -m model.training. Averages the dataset's demonstrations into one DMP skill
+(the spec: docs/superpowers/specs/2026-12-06-motion-skills-m3-design.md)."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import logging
+import re
 import sys
-from collections import Counter
 from pathlib import Path
 
+import numpy as np
 from viam_training_kit import args as kit_args
 from viam_training_kit.metrics import write_model_metrics
+
+from motion_skills.dataset import load
+from motion_skills.fit import FitError, combine, prepare
+from motion_skills.skill import SkillError
 
 log = logging.getLogger("motion-skills-training")
 HERE = Path(__file__).resolve().parent
 SKILLS = next(p for p in (HERE / "skills", HERE.parents[1] / "skills") if p.is_dir())
+NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
 def parse(argv=None):
@@ -34,24 +40,49 @@ def parse(argv=None):
     return a
 
 
+def train(tabular: str, out: Path, like_name: str, name: str, recorder: str) -> dict:
+    if not NAME.fullmatch(name):
+        raise FitError(f"skill must match [A-Za-z0-9_-]{{1,64}}, not {name!r}")
+    path = SKILLS / f"{like_name}.json"
+    if not NAME.fullmatch(like_name) or not path.is_file():
+        raise FitError(f"unknown like {like_name!r}; have {sorted(p.stem for p in SKILLS.glob('*.json'))}")
+    like = json.loads(path.read_text())
+    demos, skipped = load(tabular, recorder)
+    parts, used = [], []
+    for d in demos:
+        try:
+            parts.append(prepare(like, d))
+            used.append(d.sequence)
+        except ValueError as e:  # FitError, SkillError and numpy/DMP value errors: skip this demonstration
+            skipped.append({"sequence": d.sequence, "reason": f"{type(e).__name__}: {e}" if not isinstance(e, FitError) else str(e)})
+    for s in skipped:
+        log.warning("skipped %s: %s", s["sequence"], s["reason"])
+    if len(parts) < 2:
+        why = "; ".join(f"{s['sequence']}: {s['reason']}" for s in skipped) or "none"
+        raise FitError(f"need at least 2 good demonstrations, got {len(parts)}; skipped: {why}")
+    skill, segments = combine(like, parts, name, used)
+    report = {"skill": name, "like": like_name, "sequences": used, "skipped": skipped, "segments": segments}
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "skill.json").write_text(json.dumps(skill, indent=1))
+    (out / "report.json").write_text(json.dumps(report, indent=1))
+    rows = [{"fit_error_mm": float(np.mean(s["fit_error_mm"])) if s.get("fit_error_mm") else None,
+             "spread_mm": s.get("spread_mm")} for s in segments]
+    # The kit drops None: fit_error_mm lists dmp segments, spread_mm goal-frame segments, in layout order.
+    write_model_metrics(out, rows, ("fit_error_mm", "spread_mm"))
+    return report
+
+
 def main(argv=None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     log.info("CPU-only job: DMP fitting is numpy, no GPU needed")
     a = parse(argv)
-    import pyarrow.parquet as pq
-
-    table = pq.read_table(a.tabular_data_file)
-    log.info("tabular schema: %s", table.schema)
-    rows = table.to_pylist()
-    log.info("rows: %d; by component: %s", len(rows), Counter(r.get("component_name") for r in rows))
-    if rows:
-        log.info("first row: %s", {k: (str(v)[:300]) for k, v in rows[0].items()})
-    out = Path(a.model_output_directory)
-    out.mkdir(parents=True, exist_ok=True)
-    like = json.loads((SKILLS / f"{a.like}.json").read_text())
-    (out / "skill.json").write_text(json.dumps({**like, "name": a.skill}, indent=1))
-    (out / "report.json").write_text(json.dumps({"rows": len(rows)}))
-    write_model_metrics(out, [{"rows": len(rows)}], ("rows",))
+    try:
+        report = train(a.tabular_data_file, Path(a.model_output_directory), a.like, a.skill, a.recorder)
+    except (FitError, SkillError) as e:
+        print(f"training failed: {e}", file=sys.stderr)
+        return 1
+    for s in report["segments"]:
+        log.info("%s: %s", s["name"], {k: v for k, v in s.items() if k != "name"})
     return 0
 
 
