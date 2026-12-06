@@ -10,16 +10,11 @@ from pathlib import Path
 import numpy as np
 
 from motion_skills.dmp import DT, fit_cartesian, fit_position
+from motion_skills.fit import rows
 from motion_skills.kinematics import matrix_to_ov
 
 ROOT = Path(__file__).resolve().parents[1]
 WIPE_PARAMS = {"w_mm": {"min": 100, "max": 400, "demo": 200}, "h_mm": {"min": 100, "max": 300, "demo": 200}}
-
-
-def rows(p, r, goal):
-    """Base/world poses -> rows in the goal frame."""
-    rg, pg = goal
-    return [list(map(float, rg.T @ (pi - pg))) + list(matrix_to_ov(rg.T @ ri)) for pi, ri in zip(p, r)]
 
 
 def handle_frame(d, cabinet_frame, drawer):
