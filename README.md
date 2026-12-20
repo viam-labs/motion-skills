@@ -101,6 +101,7 @@ time: a second returns `a run is in progress`. Same arguments as `plan`.
 |---|---|
 | `arm` | Required. The arm component's name. |
 | `gripper` | The gripper's name. Without it, readings have no `jaw`. |
+| `props` | Optional `{"world": "<mujoco-sim world component>", "poses": {"<alias>": "<prop name>"}}`. Aliases match `[a-z][a-z0-9_]{0,31}`. The world is a dependency. A failed prop read fails the reading. |
 
 `Readings` returns one flat map of numbers:
 
@@ -109,6 +110,7 @@ time: a second returns `a run is in progress`. Same arguments as `plan`.
 | `x`, `y`, `z`, `o_x`, `o_y`, `o_z`, `theta` | The flange pose: mm and an orientation vector, in the arm's base frame. |
 | `j0`, `j1`, ... | The joint positions, one per joint, in degrees. |
 | `jaw` | The gripper's `jaw` meta, when it has one. |
+| `prop_<alias>_x`, `_y`, `_z` | With `props`: that prop's position from the world's `get_prop_pose`, in mm, world frame. |
 | `phase` | The mark counter. |
 
 It takes two DoCommands. Each returns `{"phase": n}`.

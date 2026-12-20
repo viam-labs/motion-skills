@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Any, ClassVar, Mapping, Sequence
 
 import numpy as np
@@ -21,14 +22,23 @@ from .fit import GOAL_KEYS
 from .kinematics import matrix_to_ov
 
 
-async def reading(arm, gripper, phase: int, extra=None) -> dict:
+ALIAS = re.compile(r"[a-z][a-z0-9_]{0,31}")
+
+
+async def reading(arm, gripper, phase: int, extra=None, world=None, props=None) -> dict:
+    """props: alias -> the world's prop name; each adds prop_<alias>_x/y/z in mm (a failed read fails the reading)."""
+    props = props or {}
     calls = [arm.get_end_position(), arm.get_joint_positions()] + ([gripper.is_holding_something()] if gripper else [])
-    pose, joints, *held = await asyncio.gather(*calls)
+    calls += [world.do_command({"command": "get_prop_pose", "prop": n}) for n in props.values()]
+    pose, joints, *rest = await asyncio.gather(*calls)
+    held, poses = rest[:len(rest) - len(props)], rest[len(rest) - len(props):]
     out = {k: float(getattr(pose, k)) for k in ("x", "y", "z", "o_x", "o_y", "o_z", "theta")}
     out.update({f"j{i}": float(v) for i, v in enumerate(joints.values)})
     if held and "jaw" in (held[0].meta or {}):
         out["jaw"] = float(held[0].meta["jaw"])
     out["phase"] = phase
+    for alias, r in zip(props, poses):
+        out.update({f"prop_{alias}_{ax}": float(v) * 1000 for ax, v in zip("xyz", r["pose"]["position"])})
     out.update(extra or {})
     return out
 
@@ -73,7 +83,19 @@ class Recorder(Sensor, EasyResource):
         a = struct_to_dict(config.attributes)
         if not a.get("arm"):
             raise ValueError("arm is required")
-        return [a["arm"]] + ([a["gripper"]] if a.get("gripper") else []), []
+        deps = [a["arm"]] + ([a["gripper"]] if a.get("gripper") else [])
+        if "props" in a:
+            p = a["props"]
+            poses = p.get("poses") if isinstance(p, Mapping) else None
+            if not isinstance(p, Mapping) or not p.get("world"):
+                raise ValueError("props.world is required")
+            if not isinstance(poses, Mapping) or not poses:
+                raise ValueError("props.poses must map aliases to prop names")
+            for alias, name in poses.items():
+                if not ALIAS.fullmatch(alias) or not isinstance(name, str) or not name:
+                    raise ValueError(f"props.poses: bad alias {alias!r} (lowercase letters, digits, _; max 32) or prop name")
+            deps.append(p["world"])
+        return deps, []
 
     def reconfigure(self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]) -> None:
         a = struct_to_dict(config.attributes)
@@ -81,9 +103,11 @@ class Recorder(Sensor, EasyResource):
         self.arm_name = a["arm"]
         self.arm: Arm = deps[a["arm"]]
         self.gripper: Gripper | None = deps.get(a.get("gripper", ""))
+        p = a.get("props")
+        self.world, self.props = (deps[p["world"]], dict(p["poses"])) if p else (None, {})
 
     async def get_readings(self, *, extra=None, timeout=None, **kwargs) -> Mapping[str, SensorReading]:
-        return await reading(self.arm, self.gripper, self.marks.phase, self.marks.extra())
+        return await reading(self.arm, self.gripper, self.marks.phase, self.marks.extra(), self.world, self.props)
 
     async def do_command(self, command: Mapping[str, Any], *, timeout=None, **kwargs) -> Mapping[str, Any]:
         if "goal" in command or "params" in command:
