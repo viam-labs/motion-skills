@@ -38,7 +38,8 @@ async def reading(arm, gripper, phase: int, extra=None, world=None, props=None) 
         out["jaw"] = float(held[0].meta["jaw"])
     out["phase"] = phase
     for alias, r in zip(props, poses):
-        out.update({f"prop_{alias}_{ax}": float(v) * 1000 for ax, v in zip("xyz", r["pose"]["position"])})
+        x, y, z = r["pose"]["position"]
+        out.update({f"prop_{alias}_{ax}": float(v) * 1000 for ax, v in zip("xyz", (x, y, z))})
     out.update(extra or {})
     return out
 

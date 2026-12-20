@@ -237,3 +237,9 @@ async def test_props_readings_still_load_as_a_demo(parent, tmp_path):
         got.append(demos[0])
     assert np.allclose(got[0].goal[1], got[1].goal[1]) and np.allclose(got[0].goal[0], got[1].goal[0])
     assert got[0].params == got[1].params
+
+
+async def test_short_prop_position_fails_the_reading():
+    short = {**POSES, "pickscene/pad": [0.35, 0.2]}
+    with pytest.raises(ValueError):
+        await reading(Arm(), Gripper(), 1, world=World(short), props=PROPS)
