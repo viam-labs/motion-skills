@@ -72,7 +72,7 @@ def train(tabular: str, out: Path, like_name: str, name: str, recorder: str) -> 
     (out / "report.json").write_text(json.dumps(report, indent=1))
     rows = [{"fit_error_mm": float(np.mean(s["fit_error_mm"])) if s.get("fit_error_mm") else None,
              "spread_mm": s.get("spread_mm")} for s in segments]
-    # The kit drops None: fit_error_mm lists dmp segments, spread_mm goal-frame segments, in layout order.
+    # The kit drops None: fit_error_mm lists dmp segments, spread_mm goal- and via-frame segments, in layout order.
     write_model_metrics(out, rows, ("fit_error_mm", "spread_mm"))
     return report
 

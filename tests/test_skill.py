@@ -96,3 +96,15 @@ def test_other_primitives_are_rejected():
             [s for s in d["segments"] if s["name"] == "wipe"][0]["fit"] = {**POS_FIT, "primitive": prim}
         with pytest.raises(SkillError, match=f"wipe: fit primitive must be dmp, got '{prim}'"):
             from_dict(bad(put))
+
+
+@pytest.mark.parametrize("phases", [[1.5], [float("nan")], [float("inf")], [True], [-1], [-1.0], ["1"]])
+def test_phases_must_be_whole_non_negative_numbers(phases):
+    with pytest.raises(SkillError, match="phases"):
+        from_dict(bad(lambda d: [s.update(phases=phases) for s in d["segments"] if s["kind"] != "gripper"]))
+
+
+@pytest.mark.parametrize("phases", [[4, 2], [2, 2]])
+def test_phases_must_be_strictly_increasing(phases):
+    with pytest.raises(SkillError, match="strictly increasing"):
+        from_dict(bad(lambda d: [s.update(phases=phases) for s in d["segments"] if s["kind"] != "gripper"]))

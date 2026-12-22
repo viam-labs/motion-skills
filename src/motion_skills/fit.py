@@ -68,6 +68,7 @@ def split(samples: list[dict], n_motion: int, use: list[list[int]] | None = None
         if len(phases) != n_motion:
             raise FitError(f"the recording has {len(phases)} phases but the layout has {n_motion} motion segments")
     else:
+        use = [[int(i) for i in u] for u in use]  # an exported layout has whole floats
         for i in (i for u in use for i in u):
             if i >= len(phases):
                 raise FitError(f"phase {i} is out of range: the recording has {len(phases)} phases")

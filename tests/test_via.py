@@ -4,8 +4,10 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from viam.utils import dict_to_struct, struct_to_dict
 
 from motion_skills import dataset
+from motion_skills.dmp import rollout
 from motion_skills.fit import Demo, FitError, fit_demos, fit_skill
 from motion_skills.kinematics import Chain, Scene
 from motion_skills.plan import Limits, place, plan
@@ -216,3 +218,16 @@ def test_null_phases_are_absent():
             return "error", str(e)
 
     assert outcome(null) == outcome(absent)
+
+
+@pytest.mark.parametrize("path", sorted((ROOT / "skills").glob("*.json")), ids=lambda p: p.stem)
+def test_exported_skill_reloads(path):
+    """`export` returns through a protobuf Struct, which turns every number into a float."""
+    exported = json.loads(json.dumps(struct_to_dict(dict_to_struct(json.loads(path.read_text())))))
+    skill = from_dict(exported)
+    assert all(type(i) is int for s in skill.segments for i in s.phases or [])
+    for s in skill.segments:
+        if s.kind == "dmp":
+            rollout(s.fit)  # loading isn't enough: a plan rolls every fit out
+    if path.stem == "pick_place":
+        assert from_dict(fit_demos(exported, demos(), "pp")[0]).via == {"prop": "block"}

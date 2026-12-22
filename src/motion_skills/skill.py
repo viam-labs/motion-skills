@@ -122,9 +122,14 @@ def _check(s: Segment, params: dict[str, Param], has_via: bool) -> None:
         raise SkillError(f"{s.name}: frame must be goal, world or via")
     if s.frame == "via" and not has_via:
         raise SkillError(f"{s.name}: a via-frame segment needs the skill to declare via")
-    if s.phases is not None and (not isinstance(s.phases, list) or not s.phases
-                                 or any(isinstance(i, bool) or not isinstance(i, int) or i < 0 for i in s.phases)):
-        raise SkillError(f"{s.name}: phases must be a list of phase indices")
+    if s.phases is not None:
+        # whole floats too: `export` returns through a protobuf Struct ([1] -> [1.0]); NaN and inf fail i % 1 == 0
+        if not isinstance(s.phases, list) or not s.phases or not all(
+                isinstance(i, (int, float)) and not isinstance(i, bool) and i >= 0 and i % 1 == 0 for i in s.phases):
+            raise SkillError(f"{s.name}: phases must be a list of phase indices")
+        s.phases = [int(i) for i in s.phases]
+        if any(a >= b for a, b in zip(s.phases, s.phases[1:])):
+            raise SkillError(f"{s.name}: phases must be strictly increasing, not {s.phases}")
     if s.kind == "gripper":
         if s.action not in ("grab", "open"):
             raise SkillError(f"{s.name}: gripper action must be grab or open")

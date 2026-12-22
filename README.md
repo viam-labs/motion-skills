@@ -17,6 +17,11 @@ Three skills ship in `skills/`: `drawer_open` (goal frame: a cabinet), `wipe_pat
 table; params `w_mm` 100 to 400 and `h_mm` 100 to 360, demo 200 x 200) and `pick_place` (goal frame: a
 pad; it also needs a `via`, the position of the block to pick, see Via frame).
 
+`pick_place` was demonstrated on a simulated xArm6 with the G2 gripper (gripper frame 176.3 mm from the
+flange). Its flange heights are for that arm and gripper, so another gripper needs its own demonstrations.
+It was proven with `grab_settle_s` 1.0, `min_clearance_mm` 2, `floor_z_mm` 80 and `skip_links`
+`["base", "base_top"]`, which are not the defaults. `via` is the block's centre.
+
 ## Config
 
 Sim configs are in [`examples/`](examples): `sim-drawers.json` and `sim-wipe.json`. Replace the
@@ -82,8 +87,8 @@ time: a second returns `a run is in progress`. Same arguments as `plan`. A `run`
 **Via frame.** A skill with a top-level `"via": {"prop": "<name>"}`, like `pick_place`, has segments with
 `"frame": "via"`. They sit on a second pose, such as where an object is. `plan` and `run` then require a
 `via` field next to `goal`, a pose in a frame: `"via": {"pose": {...}, "frame": "..."}`, where `frame`
-defaults to `world`. It takes a pose only, not a visual goal. Missing coordinates default to 0, like a goal's. A missing `pose`, or a value in it
-that is not a finite number, is refused with an error. A skill without `via` refuses the field. Only the
+defaults to `world`. It takes a pose only, not a visual goal. Missing coordinates default to 0, like a
+goal's. A missing `pose`, or a value in it that is not a finite number, is refused with an error. A skill without `via` refuses the field. Only the
 via's position is used: the via frame is the goal's rotation at the via position, and a rotation in the
 `via` request is ignored.
 
@@ -207,8 +212,9 @@ The sim scripts do this: `record_demo.py` and `record_wipe.py` in the viam-mujoc
 `examples/dmp`, with `--capture capture --recorder recorder`.
 
 A segment may carry `"phases": [i, ...]`: the recorded phases it is fit from, counted from 0 and joined in
-order. Unlisted phases are dropped, and a recording may have more phases than are listed. Either every motion
-segment has `phases` or none does. `pick_place` uses them:
+order. The indices must be strictly increasing, and a gap between two listed phases of one segment is bridged:
+the positions are interpolated across it. Unlisted phases are dropped, and a recording may have more phases than
+are listed. Either every motion segment has `phases` or none does. `pick_place` uses them:
 
 | Phase | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
 |---|---|---|---|---|---|---|---|---|---|
@@ -249,7 +255,7 @@ The result, for `drawer_rec`:
 `samples` is the number of recorded samples in the phase, after trimming. `fit_error_mm` is for `dmp`
 segments only: the largest distance between the DMP's rollout and the recording. Both are lists with one entry
 per demonstration, so a `fit` from one sequence has one entry. Segments in the goal or via frame also
-report `spread_mm` (see below). The saved skill's `demo` field is `{"sequences": [...], "like": "..."}`.
+report `spread_mm` (see below), except a pressed `replay`. The saved skill's `demo` field is `{"sequences": [...], "like": "..."}`.
 
 Rules:
 
@@ -439,6 +445,8 @@ These are results on a simulated xArm6.
 - With 10, one of three drawers on a cabinet the demonstrations never used failed on every run (0 of 6). With
   50, all three opened.
 - Record about 10, and more when targets will sit beyond the demonstrated area.
+- Wiping was weaker: with 50 demonstrations DMP wiped 44% of patches inside the demonstrated sizes and 15%
+  outside, and nearly all failures were refused at planning, before the arm moved.
 
 ## Acceptance
 
@@ -475,6 +483,6 @@ would also produce. It is a known limit, and every behaviour check above passed.
 ## Development
 
 ```sh
-uv run pytest -q    # 232 tests, no machine needed
+uv run pytest -q    # 248 tests, no machine needed
 ./run.sh            # the module's entrypoint (uv run src/main.py)
 ```
