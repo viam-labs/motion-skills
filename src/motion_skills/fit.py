@@ -252,8 +252,11 @@ def prepare(like: dict, demo: Demo) -> dict[str, Part]:
         keys = [f"prop_{like['via']['prop']}_{a}" for a in "xyz"]
         if any(k not in demo.first for k in keys):
             raise FitError(f"the recording has no {keys[0][:-1]}x/y/z (the skill's via prop)")
-        via = (demo.goal[0], np.array([float(demo.first[k]) for k in keys]))
-    use = [s["phases"] for s in motion] if all("phases" in s for s in motion) else None
+        xyz = [demo.first[k] for k in keys]
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and np.isfinite(v) for v in xyz):
+            raise FitError(f"{keys[0][:-1]}x/y/z (the skill's via prop) must be finite numbers, not {xyz}")
+        via = (demo.goal[0], np.array(xyz, float))
+    use = [s["phases"] for s in motion] if all(s.get("phases") is not None for s in motion) else None
     try:
         phases = iter(split(demo.samples, len(motion), use))
     except FitError as e:
@@ -332,4 +335,5 @@ def fit_demos(like: dict, demos: list[Demo], name: str):
 
 def fit_skill(like: dict, samples: list[dict], goal, params: dict, name: str, sequence: str):
     """M2's one-recording fit: fit_demos with one demonstration."""
-    return fit_demos(like, [Demo(samples, goal, params, sequence)], name)
+    first = min(samples, key=lambda s: s["t"], default={})
+    return fit_demos(like, [Demo(samples, goal, params, sequence, first)], name)

@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from motion_skills import dataset
-from motion_skills.fit import Demo, FitError, fit_demos
+from motion_skills.fit import Demo, FitError, fit_demos, fit_skill
 from motion_skills.kinematics import Chain, Scene
 from motion_skills.plan import Limits, place, plan
 from motion_skills.skill import SkillError, from_dict
@@ -181,3 +181,38 @@ def test_malformed_via_is_an_error_result(via):
         out = asyncio.run(r.do({cmd: {"skill": "pick_place", "goal": goal, "via": via}}))
         assert out["ok"] is False and "via must" in out["error"], out
     assert r.arm.calls == []
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), None, True, "450"])
+def test_fit_rejects_a_bad_via_prop(bad):
+    d = demos()[0]
+    d.first = {**d.first, "prop_block_y": bad}
+    with pytest.raises(FitError, match="prop_block"):
+        fit_demos(like(), [d], "x")
+
+
+def test_fit_skill_takes_the_via_from_the_earliest_sample():
+    d = demos()[0]
+    rows = dataset.load_rows(PICK)[d.sequence]
+    samples = [{**r, "phase": int(r["phase"]), "t": ts - rows[0][0]} for ts, r in rows]
+    samples[1:] = [{**s, "prop_block_x": float("nan")} for s in samples[1:]]  # only the earliest counts
+    skill, _ = fit_skill(like(), samples[::-1], d.goal, {}, "pp", d.sequence)
+    assert skill["via"] == {"prop": "block"}
+
+
+def test_null_phases_are_absent():
+    d = demos()[0]
+    null, absent = like(), like()
+    for s in null["segments"]:
+        if s["kind"] != "gripper":
+            s["phases"] = None
+    for s in absent["segments"]:
+        s.pop("phases", None)
+
+    def outcome(layout):
+        try:
+            return "ok", fit_demos(layout, [d], "x")[1]
+        except FitError as e:
+            return "error", str(e)
+
+    assert outcome(null) == outcome(absent)
