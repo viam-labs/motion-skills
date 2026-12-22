@@ -34,6 +34,7 @@ class Segment:
     keep_speed: bool = False
     contact: dict | None = None  # None: not a contact segment
     phases: list[int] | None = None  # recorded phase indices the segment is fit from
+    fallback: str | None = None  # "joint": the planner may replace a failed approach with a joint-space move
 
     @property
     def is_arm(self) -> bool:
@@ -86,6 +87,13 @@ def from_dict(d: dict) -> Skill:
     arm = [s for s in segs if s.is_arm]
     if len({s.phases is None for s in arm}) > 1:
         raise SkillError("either every motion segment has phases or none does")
+    for s in segs:
+        if s.fallback is None:
+            continue
+        if s.fallback != "joint":
+            raise SkillError(f'{s.name}: fallback must be "joint"')
+        if s is not arm[0] or s.kind != "dmp" or s.frame != "world":
+            raise SkillError(f"{s.name}: fallback needs a world-frame dmp that is the skill's first motion")
     for a, b in zip(arm, arm[1:]):
         if a.press_mm and b.press_mm and a.press_mm != b.press_mm:
             raise SkillError(f"{a.name}, {b.name}: consecutive pressed segments need the same press_mm")
@@ -113,7 +121,7 @@ def _segment(s: dict) -> Segment:
         name=s["name"], kind=s["kind"], frame=s.get("frame", "goal"), action=s.get("action"),
         fit=s.get("fit"), poses=s.get("poses"), scale=s.get("scale", {}),
         keep_speed=bool(s.get("keep_speed", False)), contact=s.get("contact"),
-        phases=s.get("phases"),
+        phases=s.get("phases"), fallback=s.get("fallback"),
     )
 
 
