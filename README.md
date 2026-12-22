@@ -36,7 +36,7 @@ Sim configs are in [`examples/`](examples): `sim-drawers.json` and `sim-wipe.jso
 | `floor_z_mm` | World z of the floor, default 0. |
 | `min_clearance_mm` | Smallest allowed clearance, default 10. |
 | `playback` | `waypoint_ms` (default 20), `max_joint_deg_s` (default 60) and `grab_settle_s` (default 0). A segment faster than the cap is retimed. `grab_settle_s` waits that many seconds before each gripper `grab`, so the arm settles first. It must be finite and not negative. |
-| `skip_links` | Arm links left out of the clearance check. Default `["base_link", "shoulder_link"]` (UR5e names). On the xArm6 set `["base", "base_top"]`. |
+| `skip_links` | Arm links left out of the obstacle clearance check (the fallback's self-collision check still includes them). Default `["base_link", "shoulder_link"]` (UR5e names). On the xArm6 set `["base", "base_top"]`. |
 | `vision` | Vision services a visual goal may use. They are dependencies. |
 | `recorder` | The recorder sensor's name. Required for `fit`. |
 | `tool` | Optional `{length_mm, radius_mm}`: one capsule for the tool, instead of the gripper's geometries. |
@@ -81,7 +81,8 @@ can't be met or a plan that fails its checks, a `failed` list of `{check, segmen
 run of consecutive arm segments, gripper segments between them. It returns the plan result plus
 `moves` (per move: `segments`, `duration_s`, `end_error_mm`) and `warnings`. A plan that fails is not
 played. A failure mid-run stops the arm and returns `ok: false`, `error` and `segments`. One run at a
-time: a second returns `a run is in progress`. Same arguments as `plan`. A `run` that played also returns
+time: a second returns `a run is in progress`. `run` also refuses to move if a joint is more than 1 degree
+from where it was when planning started (the arm moved while planning). Same arguments as `plan`. A `run` that played also returns
 `plan_ms`, the time from the request to the start of playback.
 
 **Via frame.** A skill with a top-level `"via": {"prop": "<name>"}`, like `pick_place`, has segments with
@@ -96,12 +97,21 @@ via's position is used: the via frame is the goal's rotation at the via position
 second way to get there. It is allowed only on a skill's first motion, and only if that is a `dmp` in the
 `world` frame. `"joint"` is the only value. `plan` and `run` always try the taught approach first. Only if that
 plan fails a check do they replace the approach with a move in joint space, a straight line between joint
-positions. They try arm poses at the approach's end, smallest move first, and use the first whose whole plan
-passes. A pose is also skipped if the arm would collide with itself anywhere in the plan. If none passes, you get
-the taught plan's failures. `plan` and `run` return `fallback`: the replaced segment's name, or `null`.
+positions. They try arm poses at the approach's end, smallest move first, and use the first it finds whose whole
+plan passes. A pose is also skipped if the arm would collide with itself anywhere in the plan. If none passes,
+you get the taught plan's failures. `plan` and `run` return `fallback`: the replaced segment's name, or `null`.
+On a fallback plan only the tool may touch the object the goal belongs to; the arm's links must keep
+`min_clearance_mm` from it too.
 
 **The joint move goes where nobody demonstrated.** A joint can swing over 200 degrees, and the approach may
-take longer. List everything near the arm in `obstacles`.
+take longer. List everything within the arm's reach in `obstacles`, and know what is checked:
+
+- Only links with capsule (or sphere) shapes are checked. Links with box or mesh shapes are not checked against
+  obstacles or for self-collision. On the xArm6 the wrist and upper forearm are boxes, so keep extra room
+  around the arm.
+- Links in `skip_links` are not checked against obstacles. They are still checked for self-collision.
+- A `tool` radius wide enough to overlap a wrist link makes every arm pose fail the self-collision check, so
+  the fallback never applies.
 
 A skill from `fit`, training or `export` keeps the line from the skill it came from. A skill fitted or trained
 before `wipe_patch` had it needs `"fallback": "joint"` added to its `approach` by hand.
@@ -497,6 +507,6 @@ would also produce. It is a known limit, and every behaviour check above passed.
 ## Development
 
 ```sh
-uv run pytest -q    # 248 tests, no machine needed
+uv run pytest -q    # 284 tests, no machine needed
 ./run.sh            # the module's entrypoint (uv run src/main.py)
 ```
