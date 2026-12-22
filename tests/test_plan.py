@@ -253,10 +253,7 @@ def test_fallback_contact_exempts_only_the_tool():
     q0 = np.radians([-186.4837235, -93.088202, 61.06583, -93.3221866, -102.3932644, 47.5984619])
     sk = from_dict(copy.deepcopy(WIPE_PATCH))
     p = plan(CHAIN, q0, sk, {"w_mm": 200.0, "h_mm": 200.0}, (table.r, table.p), scene, "table", Limits())
-    if p.ok:  # no link but the tool may come within min_clearance_mm of the table, contact or not
-        far_tool = [(np.array([0.0, 0.0, -1e6]), np.array([0.0, 0.0, -1e6]), 1.0)]
-        links = Scene([table], skip_links=scene.skip_links, tool_capsules=far_tool)
-        assert min(links.clearances(CHAIN, q)["table/top"] for st in arm_steps(p) for q in st.q[::5]) >= 10.0
+    assert not p.ok and p.fallback is None  # every arm pose brings a link within min_clearance_mm of the table
 
 
 def test_fallback_checks_self_collision_past_the_approach(monkeypatch, swung):

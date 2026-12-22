@@ -504,6 +504,19 @@ normalised path cuts the corners (x extent 196.7 mm against about 200). The othe
 1.8 to 4.9 mm from each other. This is real disagreement between demonstrations, which a human demonstrator
 would also produce. It is a known limit, and every behaviour check above passed.
 
+The joint-space fallback, on the simulated xArm6 with `wipe_patch` trained from 50 demonstrations. Same 70 starts
+and patch sizes with and without it, first try only:
+
+| Patches | Taught approach only | With the fallback |
+|---|---|---|
+| 120x120, 200x200, 300x200 (inside the demonstrated sizes) | 22/50 | 48/50 |
+| 200x300, 200x360, 300x300, 400x200, 400x360 (outside) | 3/20 | 12/20 |
+
+Success is at least 95 % coverage with contact held throughout. The 25 that worked before still work and don't
+use the fallback. All 8 misses outside are 400 mm wide: at least 99 % covered, but the pad lost contact for part
+of the wipe. Inside, one did the same, and one never started because the arm couldn't reach its start pose.
+A plan that uses the fallback takes longer, up to 43 s here.
+
 ## Development
 
 ```sh
