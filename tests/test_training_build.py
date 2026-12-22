@@ -13,9 +13,11 @@ def build(tmp_path) -> Path:
         names = set(t.getnames())
         t.extractall(tmp_path / "pkg", filter="data")
     for need in ("./setup.py", "./model/training.py", "./model/skills/drawer_open.json",
-                 "./motion_skills/fit.py", "./motion_skills/dataset.py", "./motion_skills/kinematics.py"):
+                 "./model/skills/pick_place.json", "./motion_skills/fit.py", "./motion_skills/dataset.py",
+                 "./motion_skills/kinematics.py"):
         assert need in names, need
     assert not any(n.endswith(("service.py", "recorder.py", "cloud.py")) for n in names)
+    assert not any(n.endswith(("promp.py", "matcher.py", "reactive_skill.py")) for n in names)
     return tmp_path / "pkg"
 
 

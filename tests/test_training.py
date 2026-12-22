@@ -2,6 +2,7 @@ import json
 import sys
 
 import numpy as np
+import pytest
 
 from tests.demos import ROOT, goal_row, move, npz, rescale_phase, samples, write_tabular
 
@@ -9,6 +10,8 @@ sys.path.insert(0, str(ROOT / "training"))
 from model.training import main  # noqa: E402
 
 from motion_skills.skill import from_dict  # noqa: E402
+
+PICK = ROOT / "tests" / "fixtures" / "pick_two.parquet"
 
 
 def drawer_goal():
@@ -92,3 +95,29 @@ def test_wipe_set_of_sizes(tmp_path):
     assert code == 0
     report = json.loads((out / "report.json").read_text())
     assert {s["name"]: s for s in report["segments"]}["wipe"]["spread_mm"] < 3.0
+
+
+def test_trains_pick_place(tmp_path):
+    code, out = run(tmp_path, PICK, like="pick_place", skill="pick_trained")
+    assert code == 0
+    assert from_dict(json.loads((out / "skill.json").read_text())).via == {"prop": "block"}
+    assert json.loads((out / "report.json").read_text())["fit_s"] > 0
+
+
+@pytest.mark.parametrize("method", ["promp", "bpc", "vinn", "'promp'"])
+def test_other_methods_fail(tmp_path, method):
+    with pytest.raises(SystemExit) as e:
+        main([f"--tabular_data_file={PICK}", f"--model_output_directory={tmp_path}", "--like=pick_place",
+              "--skill=x", f"--method={method}"])
+    assert e.value.code != 0
+
+
+def test_dmp_method_is_accepted_quoted(tmp_path):
+    assert main([f"--tabular_data_file={PICK}", f"--model_output_directory={tmp_path}", "--like=pick_place",
+                 "--skill=x", "--method='dmp'"]) == 0
+
+
+def test_recordings_without_the_prop_are_skipped(tmp_path, caplog):
+    # drawer_set(tmp_path) recordings have no prop_block_* columns
+    code, _ = run(tmp_path, drawer_set(tmp_path), like="pick_place", skill="x")
+    assert code != 0 and "prop_block" in caplog.text
