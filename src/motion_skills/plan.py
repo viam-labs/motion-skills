@@ -40,6 +40,7 @@ class Plan:
     failed: list[dict] = field(default_factory=list)
     retimed: dict[str, float] = field(default_factory=dict)
     closest_mm: float = float("inf")
+    fallback: str | None = None  # the segment whose taught path a joint-space move replaced
 
     @property
     def ok(self) -> bool:
@@ -56,6 +57,7 @@ class Plan:
         if np.isfinite(self.closest_mm):
             checks_["clearance"]["closest_mm"] = round(self.closest_mm, 1)
         return {"ok": self.ok, "duration_s": round(self.duration_s, 2), "checks": checks_, "failed": self.failed,
+                "fallback": self.fallback,
                 "retimed": {k: round(v, 2) for k, v in self.retimed.items()},
                 "closest_mm": None if not np.isfinite(self.closest_mm) else round(self.closest_mm, 1)}
 
@@ -143,13 +145,59 @@ def place(skill: Skill, params: dict, goal: Pose, current: Pose, factors: dict |
     return steps
 
 
+def _joint_move(chain: Chain, st: Step, q0: np.ndarray, q1: np.ndarray, max_deg_s: float) -> None:
+    """Replace the step's path with a min-jerk straight line in joint space from q0 to q1."""
+    largest = np.degrees(np.abs(q1 - q0).max())
+    duration = max(1.0, 1.02 * 1.875 * largest / max_deg_s)  # 1.875: min-jerk peak over mean speed
+    t = np.linspace(0.0, 1.0, int(np.ceil(duration / DT)) + 1)
+    st.q = q0 + np.outer(t**3 * (10.0 - 15.0 * t + 6.0 * t**2), q1 - q0)
+    frames = [chain.fk(q) for q in st.q]
+    st.r, st.p = [r for r, _ in frames], np.array([p for _, p in frames])
+    st.duration_s = (len(t) - 1) * DT
+
+
+def _reaches(chain: Chain, q: np.ndarray, steps: list[Step]) -> bool:
+    """Coarse pre-screen: can the arm follow the steps from q? IK on every 25th pose and each step's last."""
+    for st in steps:
+        for i in [*range(0, len(st.p), 25), len(st.p) - 1]:
+            q, _ = chain.ik(st.r[i], st.p[i], q, iters=60)
+            if np.linalg.norm(chain.fk(q)[1] - st.p[i]) > checks.REACH_MM or not chain.in_limits(q):
+                return False
+    return True
+
+
 def plan(chain: Chain, q0: np.ndarray, skill: Skill, params: dict, goal: Pose, scene: Scene,
          goal_owner: str | None, limits: Limits, via: Pose | None = None) -> Plan:
+    """The taught plan. If it fails and a segment opts in to "fallback", that segment becomes a joint-space
+    move to the first arm pose (smallest move first) whose whole plan passes."""
+    args = (chain, q0, skill, params, goal, scene, goal_owner, limits, via)
+    taught = _attempt(*args)
+    k = next((i for i, st in enumerate(taught.steps) if st.seg.fallback), None)
+    if taught.ok or k is None:
+        return taught
+    later = [st for st in taught.steps[k + 1:] if st.kind == "arm"]
+    for q in chain.ik_all(later[0].r[0], later[0].p[0], q0):
+        if not _reaches(chain, q, later):
+            continue
+        out = _attempt(*args, joint=q)
+        if out.ok and not any(checks.self_collision_failure(st.name, chain, st.q, scene)
+                              for st in out.steps if st.kind == "arm"):
+            out.fallback = taught.steps[k].name
+            return out
+    return taught
+
+
+def _attempt(chain: Chain, q0: np.ndarray, skill: Skill, params: dict, goal: Pose, scene: Scene,
+             goal_owner: str | None, limits: Limits, via: Pose | None, joint: np.ndarray | None = None) -> Plan:
+    """One plan, retimed. joint: arm pose the fallback segment moves to in joint space instead of its taught path."""
     current = chain.fk(q0)
     factors: dict[str, float] = {}
     for _ in range(4):  # retime rounds: one or two settle in practice
         applied = dict(factors)
         steps = place(skill, params, goal, current, factors, via)
+        if joint is not None:
+            st = next(st for st in steps if st.seg.fallback)
+            _joint_move(chain, st, q0, joint, limits.max_joint_deg_s)
         out, changed = _solve(chain, q0, steps, scene, goal_owner, limits, factors)
         if not changed:
             break
@@ -177,16 +225,18 @@ def _solve(chain, q0, steps, scene, goal_owner, limits, factors) -> tuple[Plan, 
         if st.kind != "arm":
             continue
         bad = False
+        solved = st.q is not None  # a joint move: nothing to solve, join up or retime
         if st.seg.kind == "replay" and np.linalg.norm(st.p[0] - end_prev) > checks.CONTINUITY_MM:
             add(checks.fail("continuity", st.name, 0,
                             f"starts {np.linalg.norm(st.p[0] - end_prev):.1f} mm from the previous end"))
-        st.q, reach = checks.ik_path(chain, st.p, st.r, q_prev)
-        if reach:
-            add(checks.fail("reach", st.name, *reach))
+        if not solved:
+            st.q, reach = checks.ik_path(chain, st.p, st.r, q_prev)
+            if reach:
+                add(checks.fail("reach", st.name, *reach))
         add(checks.limits_failure(st.name, chain, st.q))
         add(checks.flip_failures(st.name, st.q, q_prev, limits.flip_step_deg))
         peak = checks.peak_speed_deg_s(st.q, st.q[0])  # in-segment only; the boundary step is the flip check's
-        if peak > limits.max_joint_deg_s * 1.001 and not bad:
+        if peak > limits.max_joint_deg_s * 1.001 and not bad and not solved:
             factors[st.name] = factors.get(st.name, 1.0) * peak / limits.max_joint_deg_s * 1.02
             changed = True
         skip = (goal_owner,) if (st.contact and goal_owner) else ()

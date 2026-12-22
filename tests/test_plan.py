@@ -4,7 +4,10 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 import pytransform3d.rotations as pr
+
+from motion_skills.checks import self_collision_failure
 
 from motion_skills.dmp import DT, fit_cartesian, fit_position
 from motion_skills.kinematics import Box, CapsuleObstacle, Chain, Scene, angle_between_deg, matrix_to_ov, rot_z
@@ -132,3 +135,104 @@ def test_flip_check():
     f = flip_failures("s", q, np.zeros(6), 5.0)
     assert f and f["check"] == "flip" and abs(f["t_s"] - 3 * DT) < 1e-9
     assert flip_failures("s", np.zeros((5, 6)), np.zeros(6), 5.0) is None
+
+
+XARM6 = Chain.from_file(Path(__file__).parent / "fixtures" / "xarm6_kinematics.json")
+START = np.radians([2.4614, -1.8401, -19.7135, 1.8472, -67.8467, 271.5265])
+WIPE_PATCH = json.loads((Path(__file__).parent.parent / "skills" / "wipe_patch.json").read_text())
+PATCH_GOAL = (np.eye(3), np.array([250.0, -180.0, 200.0]))
+
+
+def patch_plan(fallback=True, w_mm=200.0, goal=PATCH_GOAL, deg_s=60.0, obstacles=()):
+    """skills/wipe_patch.json on the xArm6, over a table on a pedestal at PATCH_GOAL."""
+    d = copy.deepcopy(WIPE_PATCH)
+    if fallback:
+        next(s for s in d["segments"] if s["name"] == "approach")["fallback"] = "joint"
+    g = PATCH_GOAL[1]
+    scene = Scene([Box("table/top", g + [-50, -50, -30], g + [450, 410, 0]),
+                   Box("table/pedestal", g + [100, 80, -250], g + [300, 280, -30]), *obstacles],
+                  skip_links=("base", "base_top", "lower_forearm"),
+                  tool_capsules=[(np.array([0.0, 0.0, 30.0]), np.array([0.0, 0.0, 45.0]), 30.0)])
+    return plan(XARM6, START, from_dict(d), {"w_mm": w_mm, "h_mm": 200.0}, goal, scene, "table", Limits(deg_s, 2.0))
+
+
+@pytest.fixture(scope="module")
+def taught():
+    return patch_plan(fallback=False)
+
+
+@pytest.fixture(scope="module")
+def swung():
+    return patch_plan()
+
+
+def arm_steps(p):
+    return [s for s in p.steps if s.kind == "arm"]
+
+
+def test_taught_approach_fails_and_without_the_key_nothing_replaces_it(taught):
+    assert not taught.ok
+    assert {(f["check"], f["segment"]) for f in taught.failed} == {("flip", "approach"), ("limits", "approach")}
+    assert taught.summary()["fallback"] is None
+
+
+def test_fallback_replaces_a_failing_approach_with_a_joint_move(swung):
+    assert swung.ok, swung.failed
+    assert swung.summary()["fallback"] == "approach"
+    approach = arm_steps(swung)[0]
+    assert approach.name == "approach" and np.array_equal(approach.q[0], START)
+    q = np.vstack([s.q for s in arm_steps(swung)])
+    assert np.degrees(np.abs(np.diff(q, axis=0))).max() <= Limits().flip_step_deg
+    for st in arm_steps(swung):
+        assert np.degrees(np.abs(np.diff(st.q, axis=0))).max() / DT <= 60.0 * 1.001
+    assert len(approach.p) == len(approach.r) == len(approach.q)
+    assert np.isclose(approach.duration_s, (len(approach.q) - 1) * DT)
+    for qi, pi, ri in zip(approach.q, approach.p, approach.r):
+        r_fk, p_fk = XARM6.fk(qi)
+        assert np.allclose(pi, p_fk) and np.allclose(ri, r_fk)
+
+
+def test_fallback_tries_the_next_arm_pose():
+    p = patch_plan(w_mm=300.0)  # the nearest arm pose runs out of reach mid-wipe
+    assert p.ok, p.failed
+    assert arm_steps(p)[0].q[-1][4] > 0
+
+
+def test_fallback_move_is_timed_to_the_speed_limit(swung):
+    slow = patch_plan(deg_s=20.0)
+    assert slow.ok, slow.failed
+    assert np.isclose(arm_steps(slow)[0].duration_s, 3 * arm_steps(swung)[0].duration_s, rtol=0.02)
+
+
+def test_fallback_returns_the_taught_failures_when_no_arm_pose_passes():
+    far = (np.eye(3), np.array([2500.0, -180.0, 200.0]))
+    p = patch_plan(goal=far)
+    assert not p.ok and p.fallback is None
+    assert p.failed == patch_plan(fallback=False, goal=far).failed
+
+
+def test_fallback_move_is_checked_against_obstacles(swung):
+    """A post on the nearest passing move's flange path: the other arm pose is used instead."""
+    approach = arm_steps(swung)[0]
+    mid = approach.p[len(approach.p) // 2]
+    p = patch_plan(obstacles=[Box("post/box", mid - 20, mid + 20)])
+    assert p.ok and p.fallback == "approach", p.failed
+    assert not np.allclose(arm_steps(p)[0].q[-1], approach.q[-1], atol=0.01)
+
+
+def test_fallback_rejects_a_self_colliding_pose(monkeypatch, taught):
+    monkeypatch.setattr(Scene, "self_clearance", lambda *_: (-1.0, "a and b"))
+    assert self_collision_failure("s", XARM6, START[None], Scene([]))["check"] == "self_collision"
+    p = patch_plan()
+    assert not p.ok and p.failed == taught.failed and p.fallback is None
+
+
+def test_fallback_key_changes_nothing_when_the_taught_plan_passes():
+    sk = wipe_skill()
+    opted = copy.deepcopy(sk)
+    opted.segments[0].fallback = "joint"
+    a = plan(CHAIN, READY, sk, W200, GOAL, Scene([]), None, Limits())
+    b = plan(CHAIN, READY, opted, W200, GOAL, Scene([]), None, Limits())
+    assert a.ok and b.fallback is None and a.summary() == b.summary()
+    for x, y in zip(arm_steps(a), arm_steps(b)):
+        assert np.array_equal(x.q, y.q) and np.array_equal(x.p, y.p) and np.array_equal(x.r, y.r)
