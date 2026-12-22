@@ -341,6 +341,14 @@ class Runner:
         if not move or not p.ok:
             return out
         out["plan_ms"] = round((time.perf_counter() - t_start) * 1000, 2)
+        try:  # planning takes seconds: the plan's first move is wrong if the arm has moved meanwhile
+            off = np.degrees(np.abs(await self.state.joints() - q0))
+        except Exception as e:
+            return {**out, "ok": False, "error": f"{type(e).__name__}: {e}"}
+        if not off.max() <= 1.0:  # a NaN reading refuses too
+            k = int(off.argmax())
+            return {**out, "ok": False, "error": f"the arm moved while planning: {chain.joints[k].name} is "
+                                                 f"{off[k]:.1f} deg from where the plan starts; run again"}
         try:
             pb = self.config.get("playback", {})
             played = await play(p, self.arm, self.gripper, float(pb.get("waypoint_ms", 20)),

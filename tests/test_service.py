@@ -111,6 +111,33 @@ async def test_run_refuses_on_a_failed_check():
     assert r.arm.calls == [] and r.gripper.calls == []
 
 
+def moved_by(deg):
+    """A state whose second joint reading has the wrist off by deg: the arm moved while planning."""
+    state = FakeState()
+    reads = iter([READY, READY + np.radians([0.0, 0.0, 0.0, -0.3, deg, 0.0])])
+
+    async def joints():
+        return next(reads).copy()
+
+    state.joints = joints
+    return state
+
+
+@pytest.mark.parametrize("deg", [1.1, -1.1])
+async def test_run_refuses_when_the_arm_moved_while_planning(deg):
+    r = runner(moved_by(deg))
+    out = await r.do({"run": {"skill": "wipe_patch", "goal": GOAL, "params": {}}})
+    assert not out["ok"] and "moved while planning" in out["error"] and "1.1 deg" in out["error"], out
+    assert r.arm.calls == [] and r.gripper.calls == []
+
+
+async def test_run_moves_when_the_joints_are_within_a_degree():
+    r = runner(moved_by(0.9))
+    out = await r.do({"run": {"skill": "wipe_patch", "goal": GOAL, "params": {}}})
+    assert out["ok"], out
+    assert r.gripper.calls == ["grab", "open"]
+
+
 async def test_bad_params_rejected():
     out = await runner().do({"plan": {"skill": "wipe_patch", "goal": GOAL, "params": {"w_mm": 900}}})
     assert not out["ok"] and "w_mm" in out["error"]
