@@ -81,8 +81,8 @@ time: a second returns `a run is in progress`. Same arguments as `plan`. A `run`
 
 **Via frame.** A skill with a top-level `"via": {"prop": "<name>"}`, like `pick_place`, has segments with
 `"frame": "via"`. They sit on a second pose, such as where an object is. `plan` and `run` then require a
-`via` field next to `goal`, a pose in a frame: `"via": {"pose": {...}, "frame": "..."}`. It takes a pose
-only, not a visual goal. Missing coordinates default to 0, like a goal's. A missing `pose`, or a value in it
+`via` field next to `goal`, a pose in a frame: `"via": {"pose": {...}, "frame": "..."}`, where `frame`
+defaults to `world`. It takes a pose only, not a visual goal. Missing coordinates default to 0, like a goal's. A missing `pose`, or a value in it
 that is not a finite number, is refused with an error. A skill without `via` refuses the field. Only the
 via's position is used: the via frame is the goal's rotation at the via position, and a rotation in the
 `via` request is ignored.
@@ -217,7 +217,9 @@ segment has `phases` or none does. `pick_place` uses them:
 So a `pick_place` recording needs 8 marks. It also needs the block's position: give the recorder `props`
 with the alias `block`, the skill's via prop. The position in the first reading is the demonstration's via.
 The recorder reads it in the world frame, and `fit` and training use it as a point in the arm's base frame,
-so the arm's base must be at the world origin.
+so the arm's base frame must match the world frame: at the origin and not rotated. Nothing checks this, and
+otherwise the fitted skill is wrong without an error. `plan` and `run` aren't affected, because they transform
+the request's `via`.
 
 ## Fitting
 
@@ -251,8 +253,8 @@ The result, for `drawer_rec`:
 
 `samples` is the number of recorded samples in the phase, after trimming. `fit_error_mm` is for `dmp`
 segments only: the largest distance between the DMP's rollout and the recording. Both are lists with one entry
-per demonstration, so a `fit` from one sequence has one entry. Segments in the goal frame also report
-`spread_mm` (see below). The saved skill's `demo` field is `{"sequences": [...], "like": "..."}`.
+per demonstration, so a `fit` from one sequence has one entry. Segments in the goal or via frame also
+report `spread_mm` (see below). The saved skill's `demo` field is `{"sequences": [...], "like": "..."}`.
 
 Rules:
 
@@ -376,7 +378,8 @@ viam train submit custom from-registry --org-id <org-id> --dataset-id <dataset i
 
 The job reads the readings of the `recorder` component. It skips a sequence, with the reason in
 `report.json`, when the goal or a param is missing, changes mid-sequence or is NaN; when a param is outside
-`like`'s range; when the phase count doesn't match `like`; or, for a `like` with a `via`, when the first
+`like`'s range; when the phase count doesn't match `like` (for a `like` with `phases`, only when a listed phase
+is not in the recording, so extra phases are fine); or, for a `like` with a `via`, when the first
 reading's prop position is missing or not finite. It fails with fewer than 2 good
 demonstrations. Each submit creates one new version of the model package.
 
@@ -384,8 +387,8 @@ demonstrations. Each submit creates one new version of the model package.
 
 - `skill.json`: the skill, `demo.sequences` listing the sequences used.
 - `report.json`: the sequences used and skipped (with reasons) and, per segment, `samples` and
-  `fit_error_mm` per demonstration (`dmp` segments), `spread_mm` for goal-frame and via-frame segments, and
-  `fit_s`, the fit time in seconds.
+  `fit_error_mm` per demonstration (`dmp` segments), and `spread_mm` for goal-frame and via-frame segments.
+  One top-level `fit_s` is the time in seconds to load the data, fit and write `skill.json`.
 - `model_metrics.json`: the mean fit error and the spread per segment, shown on the model's page.
 
 `spread_mm` is how far the demonstrations disagree: the largest path distance (max over points, nearest-point,
