@@ -7,7 +7,8 @@ import numpy as np
 import pytest
 import pytransform3d.rotations as pr
 
-from motion_skills.checks import self_collision_failure
+from motion_skills import checks
+from motion_skills.checks import clearance_failure, ik_path, self_collision_failure
 
 from motion_skills.dmp import DT, fit_cartesian, fit_position
 from motion_skills.kinematics import Box, CapsuleObstacle, Chain, Scene, angle_between_deg, matrix_to_ov, rot_z
@@ -241,3 +242,82 @@ def test_fallback_key_changes_nothing_when_the_taught_plan_passes():
     assert a.ok and b.fallback is None and a.summary() == b.summary()
     for x, y in zip(arm_steps(a), arm_steps(b)):
         assert np.array_equal(x.q, y.q) and np.array_equal(x.p, y.p) and np.array_equal(x.r, y.r)
+
+
+def test_fallback_contact_exempts_only_the_tool():
+    """A table and start where the joint move used to pass with upper_arm_link 8.8 mm inside the table."""
+    table = Box("table/top", np.array([-50.0, -50.0, -30.0]), np.array([450.0, 410.0, 0.0]),
+                r=rot_z(-np.pi / 2), p=np.array([-260.0736669, -155.2424226, 250.3186163]))
+    floor = Box("floor", np.array([-5000.0, -5000.0, -100.0]), np.array([5000.0, 5000.0, -1.0]))
+    scene = Scene([table, floor], gripper_length_mm=20, gripper_radius_mm=50, skip_links=("base_link", "shoulder_link"))
+    q0 = np.radians([-186.4837235, -93.088202, 61.06583, -93.3221866, -102.3932644, 47.5984619])
+    sk = from_dict(copy.deepcopy(WIPE_PATCH))
+    p = plan(CHAIN, q0, sk, {"w_mm": 200.0, "h_mm": 200.0}, (table.r, table.p), scene, "table", Limits())
+    if p.ok:  # no link but the tool may come within min_clearance_mm of the table, contact or not
+        far_tool = [(np.array([0.0, 0.0, -1e6]), np.array([0.0, 0.0, -1e6]), 1.0)]
+        links = Scene([table], skip_links=scene.skip_links, tool_capsules=far_tool)
+        assert min(links.clearances(CHAIN, q)["table/top"] for st in arm_steps(p) for q in st.q[::5]) >= 10.0
+
+
+def test_fallback_checks_self_collision_past_the_approach(monkeypatch, swung):
+    approach, press, wipe = arm_steps(swung)
+    before = np.vstack([approach.p, press.p])
+    only_wipe = np.array([x for x in wipe.p if np.linalg.norm(before - x, axis=1).min() > 50])
+    assert len(only_wipe)
+
+    def overlap_in_wipe(_, chain, q):
+        near = np.linalg.norm(only_wipe - chain.fk(q)[1], axis=1).min() < 5
+        return (-1.0, "a and b") if near else (1.0, "a and b")
+
+    monkeypatch.setattr(Scene, "self_clearance", overlap_in_wipe)
+    p = patch_plan()
+    assert not p.ok and p.fallback is None
+
+
+def test_fallback_returns_the_taught_failures_when_self_collision_cant_be_checked(monkeypatch, taught):
+    def uncheckable(*_):
+        raise ValueError("no two bodies to compare")
+
+    monkeypatch.setattr(Scene, "self_clearance", uncheckable)
+    p = patch_plan()
+    assert not p.ok and p.failed == taught.failed and p.fallback is None
+
+
+def test_joint_move_is_checked_once_per_degree(monkeypatch, swung):
+    """Every check of the joint move sees poses no more than 1 deg apart."""
+    move = arm_steps(swung)[0].q
+    q = move[0] + np.linspace(0, 1, 50)[:, None] * (move[-1] - move[0])  # many degrees between points
+    seen = []
+    monkeypatch.setattr(Scene, "self_clearance", lambda _, chain, qi: seen.append(qi) or (1.0, ""))
+    monkeypatch.setattr(Scene, "clearances", lambda _, chain, qi, skip=(), tool_only=(): seen.append(qi) or {})
+    for check in (lambda: self_collision_failure("s", XARM6, q, Scene([]), line=True),
+                  lambda: clearance_failure("s", XARM6, q, Scene([]), (), 2.0, line=True)):
+        seen.clear()
+        check()
+        assert np.degrees(np.abs(np.diff(seen, axis=0)).max()) <= 1.0 + 1e-9
+        assert np.allclose(seen[0], q[0]) and np.allclose(seen[-1], q[-1])
+
+
+def test_only_the_joint_move_is_checked_densely(monkeypatch):
+    used = []
+    for name in ("clearance_failure", "self_collision_failure"):
+        real = getattr(checks, name)
+
+        def spy(segment, *a, _name=name, _real=real, line=False, **k):
+            used.append((_name, segment, line))
+            return _real(segment, *a, line=line, **k)
+
+        monkeypatch.setattr(checks, name, spy)
+    assert patch_plan().ok
+    assert {(n, s) for n, s, line in used if line} == {("clearance_failure", "approach"), ("self_collision_failure", "approach")}
+
+
+def test_ik_path_stops_trying_hard_after_the_first_miss(monkeypatch):
+    r, p = CHAIN.fk(READY)
+    pts = np.array([p, [2500.0, 0.0, 0.0], p, p])
+    used = []
+    real = Chain.ik
+    monkeypatch.setattr(Chain, "ik", lambda self, *a, iters=200: used.append(iters) or real(self, *a, iters=iters))
+    q, failure = ik_path(CHAIN, pts, [r] * 4, READY)
+    assert failure[0] == 1 and len(q) == 4
+    assert used == [200, 200, 60, 60]

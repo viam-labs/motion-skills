@@ -180,8 +180,14 @@ def plan(chain: Chain, q0: np.ndarray, skill: Skill, params: dict, goal: Pose, s
         if not _reaches(chain, q, later):
             continue
         out = _attempt(*args, joint=q)
-        if out.ok and not any(checks.self_collision_failure(st.name, chain, st.q, scene)
-                              for st in out.steps if st.kind == "arm"):
+        if not out.ok:
+            continue
+        try:
+            collides = any(checks.self_collision_failure(st.name, chain, st.q, scene, line=bool(st.seg.fallback))
+                           for st in out.steps if st.kind == "arm")
+        except ValueError:  # this arm's shapes can't be checked against each other: don't swing it
+            return taught
+        if not collides:
             out.fallback = taught.steps[k].name
             return out
     return taught
@@ -212,6 +218,7 @@ def _solve(chain, q0, steps, scene, goal_owner, limits, factors) -> tuple[Plan, 
     seen: set[str] = set()
     q_prev, end_prev = q0, chain.fk(q0)[1]
     changed = False
+    fallback = any(st.q is not None for st in steps)  # it has a joint move
 
     def add(f):
         nonlocal bad
@@ -239,8 +246,11 @@ def _solve(chain, q0, steps, scene, goal_owner, limits, factors) -> tuple[Plan, 
         if peak > limits.max_joint_deg_s * 1.001 and not bad and not solved:
             factors[st.name] = factors.get(st.name, 1.0) * peak / limits.max_joint_deg_s * 1.02
             changed = True
-        skip = (goal_owner,) if (st.contact and goal_owner) else ()
-        f, closest = checks.clearance_failure(st.name, chain, st.q, scene, skip, limits.min_clearance_mm)
+        exempt = (goal_owner,) if (st.contact and goal_owner) else ()
+        # on a fallback plan the arm's pose was never demonstrated: only the tool may touch the goal's owner
+        skip, tool_only = ((), exempt) if fallback else (exempt, ())
+        f, closest = checks.clearance_failure(st.name, chain, st.q, scene, skip, limits.min_clearance_mm,
+                                              line=solved, tool_only=tool_only)
         add(f)
         plan_.closest_mm = min(plan_.closest_mm, closest)
         q_prev, end_prev = st.q[-1], st.p[-1]

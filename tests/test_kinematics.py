@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from motion_skills.kinematics import (
     Box,
@@ -157,7 +158,7 @@ def test_ik_all_finds_every_distinct_pose_nearest_first():
             assert not XARM6.in_limits(q + turn) or np.abs(q + turn - START).sum() >= np.abs(q - START).sum()
 
 
-def test_ik_all_wraps_whole_turns_into_limits():
+def test_ik_all_respects_tight_limits():
     tight = copy.deepcopy(XARM6)
     tight.joints[5].lo, tight.joints[5].hi = np.radians([-90.0, 90.0])
     # START has joint 6 at 271 deg; from the same pose a turn back, inside the tight limits
@@ -181,6 +182,29 @@ def test_self_clearance_is_negative_when_folded_onto_itself():
     q[2] = XARM6.joints[2].hi  # elbow folded as far as it goes
     gap, pair = Scene([]).self_clearance(XARM6, q)
     assert gap < 0
-    a, b = pair.split(" and ")
-    names = [link.name for link in XARM6.links if link.capsule] + ["tool"]
-    assert abs(names.index(a) - names.index(b)) > 1
+    assert pair == "base_top and lower_forearm"
+
+
+FAR_TOOL = [(np.array([0.0, 0.0, 1e6]), np.array([0.0, 0.0, 1e6]), 1.0)]
+
+
+def only_capsules(*keep):
+    chain = copy.deepcopy(XARM6)
+    for link in chain.links:
+        if link.name not in keep:
+            link.capsule = None
+    return chain
+
+
+def test_self_clearance_neighbours_are_by_position_in_the_arm():
+    """upper_forearm has no capsule, which must not make upper_arm and lower_forearm neighbours."""
+    q = np.zeros(6)
+    q[2] = XARM6.joints[2].hi
+    gap, pair = Scene([], tool_capsules=FAR_TOOL).self_clearance(only_capsules("upper_arm", "lower_forearm"), q)
+    assert pair == "upper_arm and lower_forearm" and gap < 0
+
+
+def test_self_clearance_raises_when_nothing_can_be_compared():
+    for chain in (only_capsules(), only_capsules("gripper_mount")):
+        with pytest.raises(ValueError, match="no two bodies"):
+            Scene([]).self_clearance(chain, START)
