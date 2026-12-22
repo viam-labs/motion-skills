@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any, ClassVar, Mapping, Sequence
 
@@ -296,6 +297,7 @@ class Runner:
             return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
     async def _go(self, req: Mapping[str, Any], move: bool) -> dict:
+        t_start = time.perf_counter()
         try:
             if "skill" not in req:
                 raise SkillError(f"plan/run needs a skill (have {sorted(self.skills)})")
@@ -338,8 +340,11 @@ class Runner:
         out = {**p.summary(), "goal": found, "tool": tool_note}
         if not move or not p.ok:
             return out
+        out["plan_ms"] = round((time.perf_counter() - t_start) * 1000, 2)
         try:
-            played = await play(p, self.arm, self.gripper, float(self.config.get("playback", {}).get("waypoint_ms", 20)))
+            pb = self.config.get("playback", {})
+            played = await play(p, self.arm, self.gripper, float(pb.get("waypoint_ms", 20)),
+                                grab_settle_s=float(pb.get("grab_settle_s", 0.0)))
         except asyncio.CancelledError:
             await self._safe_stop()
             raise
@@ -390,11 +395,13 @@ class DmpSkills(Generic, EasyResource):
         if "tool" in a and not {"length_mm", "radius_mm"} <= set(a["tool"]):
             raise ValueError("tool needs length_mm and radius_mm")
         nums = [("tool." + k, v) for k, v in a.get("tool", {}).items() if k in ("length_mm", "radius_mm")]
-        nums += [("playback." + k, v) for k, v in a.get("playback", {}).items() if k in ("waypoint_ms", "max_joint_deg_s")]
+        nums += [("playback." + k, v) for k, v in a.get("playback", {}).items() if k in ("waypoint_ms", "max_joint_deg_s", "grab_settle_s")]
         nums += [("min_clearance_mm", a["min_clearance_mm"])] if "min_clearance_mm" in a else []
         for key, v in nums:
             if isinstance(v, bool) or not isinstance(v, (int, float)):
                 raise ValueError(f"{key} must be a number")
+            if key == "playback.grab_settle_s" and not 0 <= v < math.inf:  # NaN fails both
+                raise ValueError(f"{key} must be finite and not negative")
         skills = {name: load(path) for name, path in a.get("skills", {}).items()}  # fails the config on a bad file
         if any(s.needs_gripper for s in skills.values()) and not a.get("gripper"):
             raise ValueError("a configured skill has gripper segments: gripper is required")
