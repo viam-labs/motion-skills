@@ -53,7 +53,7 @@ class MachineState:
             raise RuntimeError("the module has no parent connection yet")
         return MODULE.parent
 
-    async def _base(self):
+    async def base_pose(self):
         """World -> base: (R, p) of the base in world."""
         t = await self.parent.transform_pose(PoseInFrame(reference_frame=f"{self.arm_name}_origin", pose=Pose(o_z=1)), "world")
         return _pose_rp(t.pose)
@@ -113,7 +113,7 @@ class MachineState:
                 else:
                     raise SkillError(f"{label}: {which} obstacles aren't supported (boxes and capsules only)")
         if floor_z_mm is not None:
-            rb, pb = await self._base()  # base in world: world z -> base frame
+            rb, pb = await self.base_pose()  # base in world: world z -> base frame
             big = 5000.0
             # a floor box in world, expressed in the base frame
             boxes.append(Box("floor", np.array([-big, -big, floor_z_mm - 100.0]), np.array([big, big, floor_z_mm]),

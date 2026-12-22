@@ -212,13 +212,75 @@ def test_validate_props():
             Recorder.validate_config(_cfg(arm="arm", props=bad))
 
 
-async def test_recorder_reads_props_from_its_world():
+class BaseParent:
+    """The arm's base sits at `base` in world. Anything else resolves to itself."""
+    def __init__(self, base=None):
+        self.base, self.reads, self.fail = base or Pose(o_z=1), 0, False
+
+    async def transform_pose(self, pif, dest, *a, **k):
+        if dest == "world":
+            self.reads += 1
+            if self.fail:
+                raise RuntimeError("frame system unavailable")
+            assert pif.reference_frame == "arm_origin"
+            return PoseInFrame(reference_frame=dest, pose=self.base)
+        return PoseInFrame(reference_frame=dest, pose=pif.pose)
+
+
+def props_recorder(monkeypatch, base=None):
     from viam.components.arm import Arm as VArm
     from viam.components.generic import Generic
 
     from motion_skills.recorder import Recorder
-    r = Recorder.new(_cfg(arm="arm", props={"world": "world", "poses": PROPS}),
-                     {VArm.get_resource_name("arm"): Arm(), Generic.get_resource_name("world"): World(POSES)})
+    parent = BaseParent(base)
+    monkeypatch.setattr(service, "MODULE", SimpleNamespace(parent=parent))
+    recmod._MARKS.clear()
+    cfg = _cfg(arm="arm", props={"world": "world", "poses": PROPS})
+    deps = {VArm.get_resource_name("arm"): Arm(), Generic.get_resource_name("world"): World(POSES)}
+    return Recorder.new(cfg, deps), parent, lambda: Recorder.new(cfg, deps)
+
+
+def prop_columns(out):
+    return [out[f"prop_{n}_{a}"] for n in ("block", "pad") for a in "xyz"]
+
+
+async def test_props_are_in_the_arm_base_frame(monkeypatch):
+    r, _, _ = props_recorder(monkeypatch, Pose(x=100, y=50, z=400, o_z=1, theta=90))  # base x = world y
+    assert np.allclose(prop_columns(await r.get_readings()), [-150, -300, -380, 150, -250, -400])
+
+
+async def test_props_with_the_base_at_the_origin_are_the_world_values(monkeypatch):
+    r, _, _ = props_recorder(monkeypatch)
+    plain = await reading(Arm(), None, 0, world=World(POSES), props=PROPS)
+    assert prop_columns(await r.get_readings()) == prop_columns(plain)
+
+
+async def test_base_is_read_once_until_reset_goal_or_reconfigure(monkeypatch):
+    r, parent, rebuild = props_recorder(monkeypatch)
+    for _ in range(3):
+        await r.get_readings()
+    assert parent.reads == 1
+    await r.do_command({"reset": True})
+    await r.get_readings()
+    assert parent.reads == 2
+    await r.do_command({"goal": {"pose": {"x": 1}}})
+    await r.get_readings()
+    assert parent.reads == 3
+    await rebuild().get_readings()
+    assert parent.reads == 4
+
+
+async def test_failed_base_read_fails_the_reading(monkeypatch):
+    r, parent, _ = props_recorder(monkeypatch)
+    parent.fail = True
+    with pytest.raises(RuntimeError, match="frame system"):
+        await r.get_readings()
+    parent.fail = False
+    assert "prop_block_x" in await r.get_readings()  # a failure is not cached
+
+
+async def test_recorder_reads_props_from_its_world(monkeypatch):
+    r, _, _ = props_recorder(monkeypatch)
     assert (await r.get_readings())["prop_block_x"] == 400.0
 
 

@@ -25,8 +25,9 @@ from .kinematics import matrix_to_ov
 ALIAS = re.compile(r"[a-z][a-z0-9_]{0,31}")
 
 
-async def reading(arm, gripper, phase: int, extra=None, world=None, props=None) -> dict:
-    """props: alias -> the world's prop name; each adds prop_<alias>_x/y/z in mm (a failed read fails the reading)."""
+async def reading(arm, gripper, phase: int, extra=None, world=None, props=None, base=None) -> dict:
+    """props: alias -> the world's prop name; each adds prop_<alias>_x/y/z in mm (a failed read fails the reading),
+    in the arm's base frame when base, its (R, p) in world, is given."""
     props = props or {}
     calls = [arm.get_end_position(), arm.get_joint_positions()] + ([gripper.is_holding_something()] if gripper else [])
     calls += [world.do_command({"command": "get_prop_pose", "prop": n}) for n in props.values()]
@@ -39,7 +40,10 @@ async def reading(arm, gripper, phase: int, extra=None, world=None, props=None) 
     out["phase"] = phase
     for alias, r in zip(props, poses):
         x, y, z = r["pose"]["position"]
-        out.update({f"prop_{alias}_{ax}": float(v) * 1000 for ax, v in zip("xyz", (x, y, z))})
+        v = np.array([x, y, z], dtype=float) * 1000
+        if base is not None:
+            v = base[0].T @ (v - base[1])
+        out.update({f"prop_{alias}_{ax}": float(n) for ax, n in zip("xyz", v)})
     out.update(extra or {})
     return out
 
@@ -49,12 +53,13 @@ class Marks:
         self.phase = 0
         self.goal: list[float] | None = None  # pose in the arm's base frame: x y z o_x o_y o_z theta
         self.params: dict[str, float] = {}
+        self.base = None  # cached (R, p) of the arm's base in world, for the prop columns
 
     def do(self, command: Mapping[str, Any]) -> dict:
         if "mark" in command:
             self.phase += 1
         elif "reset" in command:
-            self.phase, self.goal, self.params = 0, None, {}
+            self.phase, self.goal, self.params, self.base = 0, None, {}, None
         else:
             return {"error": f"unknown command {sorted(command)}: use mark, reset, goal or params"}
         return {"phase": self.phase}
@@ -106,9 +111,15 @@ class Recorder(Sensor, EasyResource):
         self.gripper: Gripper | None = deps.get(a.get("gripper", ""))
         p = a.get("props")
         self.world, self.props = (deps[p["world"]], dict(p["poses"])) if p else (None, {})
+        self.marks.base = None
 
     async def get_readings(self, *, extra=None, timeout=None, **kwargs) -> Mapping[str, SensorReading]:
-        return await reading(self.arm, self.gripper, self.marks.phase, self.marks.extra(), self.world, self.props)
+        base = self.marks.base
+        if self.props and base is None:  # read once, not on every 50 Hz capture
+            from . import service  # at call time, as in _set
+
+            base = self.marks.base = await service.MachineState(self.arm, self.arm_name).base_pose()
+        return await reading(self.arm, self.gripper, self.marks.phase, self.marks.extra(), self.world, self.props, base)
 
     async def do_command(self, command: Mapping[str, Any], *, timeout=None, **kwargs) -> Mapping[str, Any]:
         if "goal" in command or "params" in command:
@@ -137,7 +148,7 @@ class Recorder(Sensor, EasyResource):
             goal = [*map(float, pg), *map(float, matrix_to_ov(rg))]
             if not np.isfinite(goal).all():
                 raise ValueError("goal pose must be finite numbers")
-            self.marks.goal = goal
+            self.marks.goal, self.marks.base = goal, None
         if params is not None:
             self.marks.params = {k: float(v) for k, v in params.items()}
         return {"phase": self.marks.phase, **self.marks.extra()}

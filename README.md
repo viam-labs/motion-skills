@@ -113,7 +113,7 @@ via's position is used: the via frame is the goal's rotation at the via position
 |---|---|
 | `arm` | Required. The arm component's name. |
 | `gripper` | The gripper's name. Without it, readings have no `jaw`. |
-| `props` | Optional `{"world": "<mujoco-sim world component>", "poses": {"<alias>": "<prop name>"}}`. Aliases match `[a-z][a-z0-9_]{0,31}`. The world is a dependency. A failed prop read fails the reading. |
+| `props` | Optional `{"world": "<mujoco-sim world component>", "poses": {"<alias>": "<prop name>"}}`. Aliases match `[a-z][a-z0-9_]{0,31}`. The world is a dependency. Positions are recorded in the arm's base frame. A failed prop read, or a failed read of the arm base's pose, fails the reading. |
 
 `Readings` returns one flat map of numbers:
 
@@ -122,7 +122,7 @@ via's position is used: the via frame is the goal's rotation at the via position
 | `x`, `y`, `z`, `o_x`, `o_y`, `o_z`, `theta` | The flange pose: mm and an orientation vector, in the arm's base frame. |
 | `j0`, `j1`, ... | The joint positions, one per joint, in degrees. |
 | `jaw` | The gripper's `jaw` meta, when it has one. |
-| `prop_<alias>_x`, `_y`, `_z` | With `props`: that prop's position from the world's `get_prop_pose`, in mm, world frame. |
+| `prop_<alias>_x`, `_y`, `_z` | With `props`: that prop's position from the world's `get_prop_pose`, in mm, in the arm's base frame. The recorder reads the base's pose once and keeps it until `reset`, a `goal` or a reconfigure. |
 | `phase` | The mark counter. |
 
 It takes two DoCommands. Each returns `{"phase": n}`.
@@ -216,11 +216,6 @@ segment has `phases` or none does. `pick_place` uses them:
 
 So a `pick_place` recording needs 8 marks. It also needs the block's position: give the recorder `props`
 with the alias `block`, the skill's via prop. The position in the first reading is the demonstration's via.
-The recorder reads it in the world frame, and `fit` and training use it as a point in the arm's base frame,
-so the arm's base frame must match the world frame: at the origin and not rotated. Nothing checks this, and
-otherwise the fitted skill is wrong without an error. `plan` and `run` aren't affected, because they transform
-the request's `via`.
-
 ## Fitting
 
 **`fit`** reads a recorded sequence, fits a skill from it and saves it. The skill is playable at once.
