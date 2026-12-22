@@ -143,11 +143,16 @@ WIPE_PATCH = json.loads((Path(__file__).parent.parent / "skills" / "wipe_patch.j
 PATCH_GOAL = (np.eye(3), np.array([250.0, -180.0, 200.0]))
 
 
-def patch_plan(fallback=True, w_mm=200.0, goal=PATCH_GOAL, deg_s=60.0, obstacles=()):
+def patch_plan(fallback=True, w_mm=200.0, goal=PATCH_GOAL, deg_s=60.0, obstacles=(), wipe=True):
     """skills/wipe_patch.json on the xArm6, over a table on a pedestal at PATCH_GOAL."""
     d = copy.deepcopy(WIPE_PATCH)
     if fallback:
         next(s for s in d["segments"] if s["name"] == "approach")["fallback"] = "joint"
+    if not wipe:
+        d["segments"] = [s for s in d["segments"] if s["name"] != "wipe"]
+        next(s for s in d["segments"] if s["name"] == "approach")["fit"]["duration_s"] = 0.2
+        press = next(s for s in d["segments"] if s["name"] == "press")
+        press["poses"] = press["poses"][:5]
     g = PATCH_GOAL[1]
     scene = Scene([Box("table/top", g + [-50, -50, -30], g + [450, 410, 0]),
                    Box("table/pedestal", g + [100, 80, -250], g + [300, 280, -30]), *obstacles],
@@ -206,9 +211,9 @@ def test_fallback_move_is_timed_to_the_speed_limit(swung):
 
 def test_fallback_returns_the_taught_failures_when_no_arm_pose_passes():
     far = (np.eye(3), np.array([2500.0, -180.0, 200.0]))
-    p = patch_plan(goal=far)
+    p = patch_plan(goal=far, wipe=False)  # IK on unreachable poses is slow, so a short skill: no wipe, few poses
     assert not p.ok and p.fallback is None
-    assert p.failed == patch_plan(fallback=False, goal=far).failed
+    assert p.failed == patch_plan(fallback=False, goal=far, wipe=False).failed
 
 
 def test_fallback_move_is_checked_against_obstacles(swung):
