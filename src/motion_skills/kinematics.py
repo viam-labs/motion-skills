@@ -220,6 +220,23 @@ class Chain:
             q = q + step
         return q, False
 
+    def ik_all(self, r_target: np.ndarray, p_target: np.ndarray, q0: np.ndarray, seeds: int = 24) -> list[np.ndarray]:
+        """Every distinct in-limit solution found from q0 and random seeds around it, smallest
+        largest-joint move from q0 first. Each joint takes the whole turn nearest q0."""
+        lo, hi = np.array([j.lo for j in self.joints]), np.array([j.hi for j in self.joints])
+        draws = q0 + np.random.default_rng(0).normal(0.0, 1.0, (seeds, self.dof))
+        out: list[np.ndarray] = []
+        for seed in [q0, *np.clip(draws, lo, hi)]:
+            q, ok = self.ik(r_target, p_target, seed)
+            # turns from q0, held to the range that stays in limits (empty: the joint has no value in them)
+            k_lo, k_hi = np.ceil((lo - q) / (2 * np.pi)), np.floor((hi - q) / (2 * np.pi))
+            if not ok or np.any(k_lo > k_hi):
+                continue
+            q = q + 2 * np.pi * np.clip(np.round((q0 - q) / (2 * np.pi)), k_lo, k_hi)
+            if all(np.abs(q - other).max() >= 0.01 for other in out):
+                out.append(q)
+        return sorted(out, key=lambda q: np.abs(q - q0).max())
+
 
 # --- collision -------------------------------------------------------------------------------
 
@@ -312,24 +329,43 @@ class Scene:
     # the tool's capsules (a, b, radius mm) in the flange frame; when set they replace the single gripper capsule
     tool_capsules: list[tuple[np.ndarray, np.ndarray, float]] = field(default_factory=list)
 
-    def clearances(self, chain: Chain, q: np.ndarray, skip: tuple[str, ...] = ()) -> dict[str, float]:
-        """Smallest surface clearance (mm) from each obstacle not in `skip`, over every link and
-        the gripper. Obstacle names are `component/geometry`; `skip` holds names or component names."""
+    def _arm_capsules(
+        self, chain: Chain, q: np.ndarray, skip_links: tuple[str, ...]
+    ) -> list[tuple[str, np.ndarray, np.ndarray, float]]:
+        """(body, a, b, radius) in the base frame for every link capsule, then the tool's."""
         frames = chain.frames(q)
-        caps: list[tuple[np.ndarray, np.ndarray, float]] = []
+        caps: list[tuple[str, np.ndarray, np.ndarray, float]] = []
         starts = [(np.eye(3), np.zeros(3))]
         for i, (r, p) in enumerate(frames[:-1]):
             starts.append((r @ axis_angle(chain.joints[i].axis, q[i]), p))
         for (r, p), link in zip(starts, chain.links):
-            if link.capsule is None or link.name in self.skip_links:
+            if link.capsule is None or link.name in skip_links:
                 continue
             c = link.capsule
-            caps.append((p + r @ c.a, p + r @ c.b, c.r))
+            caps.append((link.name, p + r @ c.a, p + r @ c.b, c.r))
         r_ee, p_ee = frames[-1]
         if self.tool_capsules:
-            caps += [(p_ee + r_ee @ a, p_ee + r_ee @ b, rad) for a, b, rad in self.tool_capsules]
+            caps += [("tool", p_ee + r_ee @ a, p_ee + r_ee @ b, rad) for a, b, rad in self.tool_capsules]
         else:
-            caps.append((p_ee, p_ee + r_ee[:, 2] * self.gripper_length_mm, self.gripper_radius_mm))
+            caps.append(("tool", p_ee, p_ee + r_ee[:, 2] * self.gripper_length_mm, self.gripper_radius_mm))
+        return caps
+
+    def self_clearance(self, chain: Chain, q: np.ndarray) -> tuple[float, str]:
+        """Smallest surface gap (mm) between non-neighbouring bodies of the arm, and which two.
+        Bodies are the links with capsules, `skip_links` included, then the whole tool."""
+        names, a, b, rad = zip(*self._arm_capsules(chain, q, ()))
+        order = {name: k for k, name in enumerate(dict.fromkeys(names))}
+        body = np.array([order[name] for name in names])
+        i, j = np.nonzero(body[None, :] - body[:, None] > 1)  # each pair once, neighbours never
+        a, b, rad = np.array(a), np.array(b), np.array(rad)
+        gap = _segment_distances(a[i], b[i], a[j], b[j]) - rad[i] - rad[j]
+        k = int(gap.argmin())
+        return float(gap[k]), f"{names[i[k]]} and {names[j[k]]}"
+
+    def clearances(self, chain: Chain, q: np.ndarray, skip: tuple[str, ...] = ()) -> dict[str, float]:
+        """Smallest surface clearance (mm) from each obstacle not in `skip`, over every link and
+        the gripper. Obstacle names are `component/geometry`; `skip` holds names or component names."""
+        caps = [c[1:] for c in self._arm_capsules(chain, q, self.skip_links)]
 
         def skipped(name: str) -> bool:
             return name in skip or name.split("/")[0] in skip
