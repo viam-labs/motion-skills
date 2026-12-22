@@ -73,7 +73,7 @@ can't be met or a plan that fails its checks, a `failed` list of `{check, segmen
 {"ok": true, "duration_s": 16.4,
  "checks": {"reach": {"ok": true}, "limits": {"ok": true}, "flip": {"ok": true}, "speed": {"ok": true},
             "continuity": {"ok": true}, "clearance": {"ok": true, "closest_mm": 12.3}},
- "failed": [], "retimed": {}, "closest_mm": 12.3,
+ "failed": [], "fallback": null, "retimed": {}, "closest_mm": 12.3,
  "goal": {"source": "pose"}, "tool": "gripper geometries (14 capsules)"}
 ```
 
@@ -91,6 +91,20 @@ defaults to `world`. It takes a pose only, not a visual goal. Missing coordinate
 goal's. A missing `pose`, or a value in it that is not a finite number, is refused with an error. A skill without `via` refuses the field. Only the
 via's position is used: the via frame is the goal's rotation at the via position, and a rotation in the
 `via` request is ignored.
+
+**Joint-space fallback.** A segment with `"fallback": "joint"`, like `wipe_patch`'s `approach`, has a
+second way to get there. It is allowed only on a skill's first motion, and only if that is a `dmp` in the
+`world` frame. `"joint"` is the only value. `plan` and `run` always try the taught approach first. Only if that
+plan fails a check do they replace the approach with a move in joint space, a straight line between joint
+positions. They try arm poses at the approach's end, smallest move first, and use the first whose whole plan
+passes. A pose is also skipped if the arm would collide with itself anywhere in the plan. If none passes, you get
+the taught plan's failures. `plan` and `run` return `fallback`: the replaced segment's name, or `null`.
+
+**The joint move goes where nobody demonstrated.** A joint can swing over 200 degrees, and the approach may
+take longer. List everything near the arm in `obstacles`.
+
+A skill from `fit`, training or `export` keeps the line from the skill it came from. A skill fitted or trained
+before `wipe_patch` had it needs `"fallback": "joint"` added to its `approach` by hand.
 
 **`stop`** cancels a run and stops the arm. Returns `{"ok": true}`. The run in progress returns
 `{"ok": false, "error": "stopped"}`.

@@ -9,6 +9,7 @@ import pytest
 from motion_skills.kinematics import Box, Chain, Scene
 from motion_skills.cloud import Recording
 from motion_skills.service import DmpSkills, Runner
+from motion_skills.skill import from_dict, load
 
 ROOT = Path(__file__).resolve().parents[1]
 UR5E = json.loads((ROOT / "tests" / "fixtures" / "ur5e_kinematics.json").read_text())
@@ -74,6 +75,18 @@ async def test_plan_never_moves():
     out = await r.do({"plan": {"skill": "wipe_patch", "goal": GOAL, "params": {"w_mm": 300}}})
     assert out["ok"], out
     assert r.arm.calls == [] and r.gripper.calls == []
+
+
+async def test_wipe_patch_plan_and_export_carry_the_fallback():
+    r = runner()
+    out = await r.do({"plan": {"skill": "wipe_patch", "goal": GOAL, "params": {}}})
+    assert out["ok"] and out["fallback"] is None, out  # the taught plan passes on the UR5e
+    assert from_dict(await r.do({"export": "wipe_patch"})).segments[1].fallback == "joint"
+
+
+def test_only_wipe_patch_opts_in_to_the_fallback():
+    opted = {p.stem: [s.name for s in load(p).segments if s.fallback] for p in (ROOT / "skills").glob("*.json")}
+    assert {k: v for k, v in opted.items() if v} == {"wipe_patch": ["approach"]}
 
 
 async def test_run_plays_in_order():

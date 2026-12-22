@@ -146,8 +146,8 @@ PATCH_GOAL = (np.eye(3), np.array([250.0, -180.0, 200.0]))
 def patch_plan(fallback=True, w_mm=200.0, goal=PATCH_GOAL, deg_s=60.0, obstacles=(), wipe=True):
     """skills/wipe_patch.json on the xArm6, over a table on a pedestal at PATCH_GOAL."""
     d = copy.deepcopy(WIPE_PATCH)
-    if fallback:
-        next(s for s in d["segments"] if s["name"] == "approach")["fallback"] = "joint"
+    if not fallback:  # the shipped file opts in
+        del next(s for s in d["segments"] if s["name"] == "approach")["fallback"]
     if not wipe:
         d["segments"] = [s for s in d["segments"] if s["name"] != "wipe"]
         next(s for s in d["segments"] if s["name"] == "approach")["fit"]["duration_s"] = 0.2

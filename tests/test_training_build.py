@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 import tarfile
@@ -25,6 +26,11 @@ def test_package_imports_without_viam(tmp_path):
     pkg = build(tmp_path)
     code = "import sys; sys.modules['viam'] = None; sys.path.insert(0, sys.argv[1]); import model.training"
     subprocess.run([sys.executable, "-I", "-c", code, str(pkg)], check=True)
+
+
+def test_packaged_wipe_layout_keeps_the_fallback(tmp_path):
+    raw = json.loads((build(tmp_path) / "model" / "skills" / "wipe_patch.json").read_text())
+    assert next(s for s in raw["segments"] if s["name"] == "approach")["fallback"] == "joint"
 
 
 def test_package_runs_as_a_module(tmp_path):
