@@ -304,6 +304,17 @@ class Runner:
                 raise SkillError(f"unknown skill {req.get('skill')!r}; have {sorted(self.skills)}")
             params = resolve_params(skill, req.get("params", {}))
             goal, owner, found = await self._goal(req.get("goal", {}))
+            via = None
+            if skill.via is not None:
+                if "via" not in req:
+                    raise SkillError(f"{skill.name} needs a via ({skill.via['prop']}): pass via {{pose, frame}}")
+                pose = req["via"].get("pose") if isinstance(req["via"], Mapping) else None
+                if not isinstance(pose, Mapping) or not all(
+                        isinstance(n, (int, float)) and not isinstance(n, bool) and math.isfinite(n) for n in pose.values()):
+                    raise SkillError(f"via must be {{pose, frame}} with finite numbers in pose, not {req['via']!r}")
+                via, _ = await self.state.goal_pose(req["via"])
+            elif "via" in req:
+                raise SkillError(f"{skill.name} takes no via")
             chain, q0 = await self.state.chain(), await self.state.joints()
             scene = await self.state.obstacles(self.config.get("obstacles", []), self.config.get("floor_z_mm", 0))
             if "tool" in self.config:
@@ -317,7 +328,7 @@ class Runner:
                 scene.tool_capsules = caps
                 tool_note = f"gripper geometries ({len(caps)} capsules)"
             scene.skip_links = tuple(self.config.get("skip_links", ("base_link", "shoulder_link")))
-            p = await asyncio.to_thread(plan, chain, q0, skill, params, goal, scene, owner, self.limits())
+            p = await asyncio.to_thread(plan, chain, q0, skill, params, goal, scene, owner, self.limits(), via)
         except goal_mod.GoalError as e:
             return {"ok": False, "failed": [{"check": "goal", "segment": None, "t_s": 0, "detail": str(e)}], "error": str(e)}
         except SkillError as e:

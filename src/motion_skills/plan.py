@@ -9,7 +9,7 @@ import numpy as np
 from . import checks
 from .dmp import DT, path_length, resample, rollout, row_pose
 from .kinematics import Chain, Scene
-from .skill import Segment, Skill
+from .skill import Segment, Skill, SkillError
 
 Pose = tuple[np.ndarray, np.ndarray]  # (R, p mm), as Chain.fk returns
 
@@ -104,11 +104,16 @@ def _start_in_goal(seg: Segment, skill: Skill, params: dict) -> Pose:
     return r, p - [0.0, 0.0, seg.press_mm]
 
 
-def place(skill: Skill, params: dict, goal: Pose, current: Pose, factors: dict | None = None) -> list[Step]:
-    """Every segment's path in the base frame. goal is (R, p) in the base frame; current is the
-    arm's (R, p) now. factors: segment name -> retime factor."""
+def place(skill: Skill, params: dict, goal: Pose, current: Pose, factors: dict | None = None,
+          via: Pose | None = None) -> list[Step]:
+    """Every segment's path in the base frame. goal and via are (R, p) in the base frame; current is the
+    arm's (R, p) now. Each segment sits in its own frame's pose (via-frame segments in via). factors:
+    segment name -> retime factor."""
     factors = factors or {}
-    rg, pg = goal
+    if skill.via is not None:
+        if via is None:
+            raise SkillError(f"{skill.name} needs a via ({skill.via['prop']})")
+        via = (goal[0], via[1])  # via frame = the goal's rotation at the via position; the request's rotation is ignored
     steps: list[Step] = []
     prev = current  # (R, p) base frame
     segs = skill.segments
@@ -118,17 +123,20 @@ def place(skill: Skill, params: dict, goal: Pose, current: Pose, factors: dict |
             steps.append(Step("gripper", seg.name, action=seg.action, seg=seg))
             continue
         if seg.frame == "world":  # dmp from where the arm is to where the next segment starts
+            nf = goal if segs[i + 1].frame == "goal" else via
             r_n, p_n = _start_in_goal(segs[i + 1], skill, params)
-            end = (rg @ p_n + pg, rg @ r_n)
+            end = (nf[0] @ p_n + nf[1], nf[0] @ r_n)
             p, r = rollout(seg.fit, start=(prev[1], prev[0]), end=end, duration_s=seg.fit["duration_s"] * k)
         else:
+            frame = goal if seg.frame == "goal" else via
+            rg, pg = frame
             pinned = None
             if seg.kind == "dmp" and not (i > 0 and segs[i - 1].kind == "dmp" and segs[i - 1].frame == "world"):
                 pinned = rg.T @ (prev[1] - pg) + [0.0, 0.0, seg.press_mm]  # previous end, unpressed
             if seg.kind == "dmp" and seg.fit["type"] == "cartesian" and pinned is not None:
                 pinned = (pinned, rg.T @ prev[0])
             p, r = _goal_path(seg, skill, params, pinned, k)
-            p, r = _to_base(goal, p, r)
+            p, r = _to_base(frame, p, r)
         steps.append(Step("arm", seg.name, p=p, r=r, contact=seg.contact is not None, seg=seg,
                           duration_s=(len(p) - 1) * DT))
         prev = (r[-1], p[-1])
@@ -136,12 +144,12 @@ def place(skill: Skill, params: dict, goal: Pose, current: Pose, factors: dict |
 
 
 def plan(chain: Chain, q0: np.ndarray, skill: Skill, params: dict, goal: Pose, scene: Scene,
-         goal_owner: str | None, limits: Limits) -> Plan:
+         goal_owner: str | None, limits: Limits, via: Pose | None = None) -> Plan:
     current = chain.fk(q0)
     factors: dict[str, float] = {}
     for _ in range(4):  # retime rounds: one or two settle in practice
         applied = dict(factors)
-        steps = place(skill, params, goal, current, factors)
+        steps = place(skill, params, goal, current, factors, via)
         out, changed = _solve(chain, q0, steps, scene, goal_owner, limits, factors)
         if not changed:
             break

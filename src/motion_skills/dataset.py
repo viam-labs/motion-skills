@@ -33,8 +33,8 @@ def _num(k, v) -> float:
         raise FitError(f"{k} is not a number: {v!r}") from None
 
 
-def load(tabular: str | Path, recorder: str = "recorder") -> tuple[list[Demo], list[dict]]:
-    """Returns (demonstrations sorted by sequence id, skipped [{sequence, reason}])."""
+def load_rows(tabular: str | Path, recorder: str = "recorder") -> dict[str, list[tuple[float, dict]]]:
+    """Sequence id -> the recorder's readings as time-sorted (epoch s, readings)."""
     import pyarrow.parquet as pq
 
     by_seq: dict[str, list[tuple[float, dict]]] = defaultdict(list)
@@ -42,10 +42,16 @@ def load(tabular: str | Path, recorder: str = "recorder") -> tuple[list[Demo], l
         if row.get(COMPONENT) != recorder or row.get(METHOD) != "Readings":
             continue
         by_seq[row[SEQUENCE]].append((_seconds(row[TIME]), _readings(row[PAYLOAD])))
+    return {seq: sorted(rows, key=lambda x: x[0]) for seq, rows in by_seq.items()}
+
+
+def load(tabular: str | Path, recorder: str = "recorder") -> tuple[list[Demo], list[dict]]:
+    """Returns (demonstrations sorted by sequence id, skipped [{sequence, reason}])."""
+    by_seq = load_rows(tabular, recorder)
     demos, skipped = [], []
     for seq in sorted(by_seq):
         try:
-            demos.append(_demo(seq, sorted(by_seq[seq], key=lambda x: x[0])))
+            demos.append(_demo(seq, by_seq[seq]))
         except FitError as e:
             skipped.append({"sequence": seq, "reason": str(e)})
     return demos, skipped
@@ -73,4 +79,4 @@ def _demo(seq: str, rows: list[tuple[float, dict]]) -> Demo:
             raise FitError("a reading has a missing or NaN pose")
         samples.append({**dict(zip(POSE, pose[:7])), "phase": int(pose[7]), "t": ts - t0})
     return Demo(samples, (ov_to_matrix(*g[3:7]), np.array(g[:3])),
-                {k[len("param_"):]: float(v) for k, v in zip(pkeys, g[7:])}, seq)
+                {k[len("param_"):]: float(v) for k, v in zip(pkeys, g[7:])}, seq, first)

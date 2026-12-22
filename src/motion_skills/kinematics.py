@@ -145,7 +145,7 @@ class Chain:
         o = item.get("orientation")
         if o:
             v = o["value"]
-            rot = ov_to_matrix(v["x"], v["y"], v["z"], v["th"])
+            rot = ov_to_matrix(v["x"], v["y"], v["z"], v.get("th", 0))
         cap = None
         g = item.get("geometry")
         if g and "r" in g:
@@ -154,7 +154,7 @@ class Chain:
             gr = np.eye(3)
             if "orientation" in g:
                 v = g["orientation"]["value"]
-                gr = ov_to_matrix(v["x"], v["y"], v["z"], v["th"])
+                gr = ov_to_matrix(v["x"], v["y"], v["z"], v.get("th", 0))
             half = max(g.get("l", 2 * g["r"]) / 2.0 - g["r"], 0.0)
             axis = gr[:, 2] * half
             cap = Capsule(center - axis, center + axis, float(g["r"]))

@@ -88,3 +88,11 @@ def test_load_bad_json_names_the_path(tmp_path):
         load(f)
     with pytest.raises(SkillError, match="missing.json"):
         load(tmp_path / "missing.json")
+
+
+def test_other_primitives_are_rejected():
+    for prim in ("promp", "nope"):
+        def put(d, prim=prim):
+            [s for s in d["segments"] if s["name"] == "wipe"][0]["fit"] = {**POS_FIT, "primitive": prim}
+        with pytest.raises(SkillError, match=f"wipe: fit primitive must be dmp, got '{prim}'"):
+            from_dict(bad(put))
