@@ -1,5 +1,5 @@
 """A sequence dataset's tabular Parquet -> demonstrations. pyarrow and json only: no Viam SDK (this runs in
-the training job). Column names per the spec's Spike findings."""
+the training job)."""
 
 from __future__ import annotations
 

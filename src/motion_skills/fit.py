@@ -192,7 +192,7 @@ def mean_rows(stack: list[np.ndarray]) -> np.ndarray:
 def mean_fit(fits: list[dict]) -> dict:
     """Average DMP fits of one segment: weights, duration and positions arithmetically, orientations by
     quaternion mean. Weights average because the forcing term is linear in the path and normalised by
-    duration (see the spec, Pipeline step 4)."""
+    duration."""
     f = copy.deepcopy(fits[0])
     if len(fits) == 1:
         return f
@@ -335,6 +335,6 @@ def fit_demos(like: dict, demos: list[Demo], name: str):
 
 
 def fit_skill(like: dict, samples: list[dict], goal, params: dict, name: str, sequence: str):
-    """M2's one-recording fit: fit_demos with one demonstration."""
+    """The one-recording fit: fit_demos with one demonstration."""
     first = min(samples, key=lambda s: s["t"], default={})
     return fit_demos(like, [Demo(samples, goal, params, sequence, first)], name)

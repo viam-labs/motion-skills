@@ -1,4 +1,4 @@
-"""Skill files (format 1): load, validate, resolve params. See the spec's "Skill file" section."""
+"""Skill files (format 1): load, validate, resolve params."""
 
 from __future__ import annotations
 

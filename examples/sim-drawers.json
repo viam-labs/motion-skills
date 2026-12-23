@@ -1,9 +1,10 @@
 {
  "modules": [
   {
-   "type": "local",
-   "name": "motion-skills",
-   "executable_path": "/ABSOLUTE/PATH/TO/motion-skills/run.sh"
+   "type": "registry",
+   "name": "viam-labs_motion-skills",
+   "module_id": "viam-labs:motion-skills",
+   "version": "latest"
   },
   {
    "type": "registry",
@@ -73,7 +74,7 @@
      "right-finder"
     ],
     "skills": {
-     "drawer_open": "/ABSOLUTE/PATH/TO/motion-skills/skills/drawer_open.json"
+     "drawer_open": "drawer_open"
     },
     "obstacles": [
      "cabinet-left",

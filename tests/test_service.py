@@ -9,6 +9,7 @@ import pytest
 from motion_skills.kinematics import Box, Chain, Scene
 from motion_skills.cloud import Recording
 from motion_skills.service import DmpSkills, Runner
+from motion_skills import service as svc_mod
 from motion_skills.skill import from_dict, load
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -599,3 +600,22 @@ def test_validate_config_recorder():
     assert DmpSkills.validate_config(cfg(recorder="recorder"))[0] == ["arm"]
     with pytest.raises(ValueError):
         DmpSkills.validate_config(cfg(recorder=3))
+
+
+def test_builtin_skill_names():
+    for name in ("drawer_open", "wipe_patch", "pick_place"):
+        cfg = _cfg(skills={"mine": name}, gripper="gripper")
+        assert "gripper" in svc_mod.DmpSkills.validate_config(cfg)[0]
+        assert svc_mod.skill_path(name) == ROOT / "skills" / f"{name}.json"
+    with pytest.raises(ValueError, match="no_such.*drawer_open, pick_place, wipe_patch"):
+        svc_mod.DmpSkills.validate_config(_cfg(skills={"mine": "no_such"}))
+    for path in ("./no_such", "no_such.json", "/x/no_such"):  # still paths
+        assert svc_mod.skill_path(path) == Path(path)
+    with pytest.raises(ValueError, match="mine must be a path or a built-in name"):
+        svc_mod.DmpSkills.validate_config(_cfg(skills={"mine": 3}))
+
+
+async def test_runner_loads_a_builtin_by_name():
+    r = Runner({"mine": "wipe_patch"}, FakeState(), FakeArm(), None, {})
+    assert (await r.do({"skills": {}}))["mine"]["source"] == "config"
+    assert (await r.do({"export": "mine"}))["name"] == "wipe_patch"

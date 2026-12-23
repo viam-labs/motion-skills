@@ -1,5 +1,5 @@
-"""Custom training job: python3 -m model.training. Averages the dataset's demonstrations into one DMP skill
-(the spec: docs/superpowers/specs/2026-12-06-motion-skills-m3-design.md)."""
+"""Custom training job: python3 -m model.training. Averages the dataset's demonstrations into one DMP
+skill. See docs/training.md."""
 
 from __future__ import annotations
 
