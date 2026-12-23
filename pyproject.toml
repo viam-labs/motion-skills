@@ -1,10 +1,13 @@
 [project]
 name = "motion-skills"
-version = "0.1.0"
+version = "0.3.0"
 description = "Run DMP skills on a Viam arm"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    "viam-sdk>=0.85.2",
+    "viam-sdk>=0.86.0",
     "numpy>=1.26",
     "movement-primitives>=0.9",
     "pytransform3d>=3.6",

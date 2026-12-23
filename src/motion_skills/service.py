@@ -1,4 +1,4 @@
-"""viam-labs:motion-skills:dmp: run DMP skills on an arm. See the spec's DoCommand API."""
+"""viam-labs:motion-skills:dmp: run DMP skills on an arm. See docs/dmp.md for the DoCommand API."""
 
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ from .skill import SkillError, describe, from_dict, load, resolve_params
 from .tool import capsules_from_geometries
 
 LOGGER = getLogger(__name__)
+BUILTIN = Path(__file__).resolve().parents[2] / "skills"  # the module runs from its own checkout
 MODULE = None  # set by main.py: the running Module, for its parent connection
 
 
@@ -138,13 +139,26 @@ class MachineState:
         return out
 
 
+def skill_path(ref: str, name: str = "skill") -> Path:
+    """A config `skills` value: a path, or the bare name of a skill that ships with the module."""
+    if not isinstance(ref, str) or not ref:
+        raise SkillError(f"skills.{name} must be a path or a built-in name")
+    if "/" in ref or ref.endswith(".json"):
+        return Path(ref)
+    path = BUILTIN / f"{ref}.json"
+    if not path.is_file():
+        raise SkillError(f"skills.{name}: no built-in skill {ref!r}; have {', '.join(sorted(p.stem for p in BUILTIN.glob('*.json')))}")
+    return path
+
+
 class Runner:
     """Everything but Viam registration: testable with fakes."""
 
     def __init__(self, skills: Mapping[str, str], state, arm, gripper, config: Mapping[str, Any],
                  skills_dir: Path | None = None, reader=None):
+        skills = {name: skill_path(ref, name) for name, ref in skills.items()}
         self.skills = {name: load(path) for name, path in skills.items()}
-        self.raw = {name: json.loads(Path(path).read_text()) for name, path in skills.items()}
+        self.raw = {name: json.loads(path.read_text()) for name, path in skills.items()}
         self.source = {name: "config" for name in skills}
         self.skills_dir, self.reader = skills_dir, reader
         for f in sorted(skills_dir.glob("*.json")) if skills_dir and skills_dir.is_dir() else []:
@@ -410,7 +424,7 @@ class DmpSkills(Generic, EasyResource):
                 raise ValueError(f"{key} must be a number")
             if key == "playback.grab_settle_s" and not 0 <= v < math.inf:  # NaN fails both
                 raise ValueError(f"{key} must be finite and not negative")
-        skills = {name: load(path) for name, path in a.get("skills", {}).items()}  # fails the config on a bad file
+        skills = {name: load(skill_path(ref, name)) for name, ref in a.get("skills", {}).items()}  # fails the config on a bad file
         if any(s.needs_gripper for s in skills.values()) and not a.get("gripper"):
             raise ValueError("a configured skill has gripper segments: gripper is required")
         deps = [a["arm"]] + ([a["gripper"]] if a.get("gripper") else []) + list(a.get("vision", []))

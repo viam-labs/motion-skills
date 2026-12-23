@@ -1,9 +1,10 @@
 {
  "modules": [
   {
-   "type": "local",
-   "name": "motion-skills",
-   "executable_path": "/ABSOLUTE/PATH/TO/motion-skills/run.sh"
+   "type": "registry",
+   "name": "viam-labs_motion-skills",
+   "module_id": "viam-labs:motion-skills",
+   "version": "latest"
   }
  ],
  "services": [
@@ -15,7 +16,7 @@
     "arm": "arm",
     "gripper": "wiper",
     "skills": {
-     "wipe_patch": "/ABSOLUTE/PATH/TO/motion-skills/skills/wipe_patch.json"
+     "wipe_patch": "wipe_patch"
     },
     "obstacles": [
      "table"

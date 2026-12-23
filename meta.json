@@ -2,18 +2,30 @@
  "module_id": "viam-labs:motion-skills",
  "visibility": "private",
  "url": "https://github.com/viam-labs/motion-skills",
- "description": "Run DMP skills on an arm",
+ "description": "Teach an arm a motion by demonstration, then plan, check and replay it at a new goal (experimental)",
  "models": [
   {
    "model": "viam-labs:motion-skills:dmp",
    "api": "rdk:service:generic",
-   "short_description": "Plan, check and play DMP skills with pose or visual goals"
+   "short_description": "Plan, check and play DMP skills with pose or visual goals",
+   "markdown_link": "docs/dmp.md"
   },
   {
    "model": "viam-labs:motion-skills:recorder",
    "api": "rdk:component:sensor",
-   "short_description": "Pose, joints, jaw and a mark counter, for recording demonstrations"
+   "short_description": "Pose, joints, jaw and a mark counter, for recording demonstrations",
+   "markdown_link": "docs/recording.md"
   }
  ],
- "entrypoint": "run.sh"
+ "markdown_link": "README.md",
+ "entrypoint": "run.sh",
+ "build": {
+  "build": "scripts/build_module.sh",
+  "path": "module.tar.gz",
+  "arch": [
+   "linux/amd64",
+   "linux/arm64",
+   "darwin/arm64"
+  ]
+ }
 }

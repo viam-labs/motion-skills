@@ -1,4 +1,4 @@
-"""Build skills/*.json and tests/fixtures/reference_paths.npz from viam-mujoco-sim's dmp examples.
+"""Build skills/*.json and tests/fixtures/reference_paths.npz from viam-mujoco-sim's dmp examples (not on its main branch yet).
 
     uv run scripts/convert_examples.py <viam-mujoco-sim checkout>
 """

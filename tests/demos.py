@@ -1,5 +1,5 @@
-"""Test helpers: demonstrations from the M2 npz recordings, moved, rescaled, and written as a sequence
-dataset's tabular Parquet (the schema the spike confirmed; see the spec's Spike findings)."""
+"""Test helpers: demonstrations from the npz recordings, moved, rescaled, and written as a sequence
+dataset's tabular Parquet."""
 
 from __future__ import annotations
 
