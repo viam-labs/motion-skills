@@ -5,6 +5,10 @@ This product includes third-party material, used only by the tests:
 
 - tests/fixtures/xarm6_kinematics.json from viam-modules/viam-ufactory-xarm (arm/xarm6_kinematics.json),
   Apache-2.0, Copyright 2024 Viam.
+- tests/fixtures/arms/xarm7.json, lite6.json and xarm850.json from viam-modules/viam-ufactory-xarm at commit
+  eae18663e08a9b8efd1ac88b7c627d7a83497cd7 (arm/<name>_kinematics.json), Apache-2.0, Copyright Viam.
+- tests/fixtures/arms/cr10a.json from viam-modules/viam-dobot at commit
+  86b783b1c69767872ed5e6a9664aab7051858d4a (arm/cr10a_kinematics.json), Apache-2.0, Copyright Viam.
 - tests/fixtures/ur5e_kinematics.json from viam-modules/universal-robots at commit
   3baa567d6368a90da1f439bd44e50234ed83ebd9 (src/kinematics/ur5e.json), Apache-2.0, Copyright Viam.
 - tests/fixtures/robotiq_2f85_geometries.bin: collision geometry served by viam-labs/viam-mujoco-sim for its

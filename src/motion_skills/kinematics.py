@@ -8,6 +8,7 @@ degrees, so convert at the edge.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -45,6 +46,48 @@ def ov_to_matrix(ox: float, oy: float, oz: float, theta_deg: float) -> np.ndarra
     lat = np.arccos(np.clip(oz, -1.0, 1.0))
     lon = np.arctan2(oy, ox) if 1.0 - abs(oz) > 1e-4 else 0.0
     return rot_z(lon) @ rot_y(lat) @ rot_z(np.radians(theta_deg))
+
+
+def _lower_keys(v):
+    """RDK matches every JSON key without regard to case. Values, such as ids and types, keep theirs."""
+    if isinstance(v, dict):
+        return {k.lower(): _lower_keys(x) for k, x in v.items()}
+    return [_lower_keys(x) for x in v] if isinstance(v, list) else v
+
+
+def _number(d: dict, key: str) -> float:
+    v = d.get(key)
+    if v is None:  # missing or null is zero to RDK
+        return 0.0
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        raise ValueError(f"{key} is {v!r}, not a finite number")
+    return float(v)
+
+
+def _xyz(d: dict | None) -> np.ndarray:
+    return np.array([_number(d or {}, k) for k in "xyz"])
+
+
+def orientation_matrix(o: dict | None) -> np.ndarray:
+    """A kinematics file's orientation (`{"type": ..., "value": {...}}`, or none) as a rotation matrix, as RDK reads it."""
+    if not o or not o.get("type"):
+        return np.eye(3)
+    kind, v = o["type"], o.get("value") or {}
+    if kind == "euler_angles":  # radians
+        yaw, pitch, roll = (_number(v, k) for k in ("yaw", "pitch", "roll"))
+        return rot_z(yaw) @ rot_y(pitch) @ axis_angle(np.array([1.0, 0.0, 0.0]), roll)
+    if kind == "quaternion":  # any length: only the direction of (w, x, y, z) is used
+        axis = _xyz(v)
+        n = np.linalg.norm(axis)
+        return axis_angle(axis, 2.0 * np.arctan2(n, _number(v, "w"))) if n else np.eye(3)
+    if kind not in ("ov_degrees", "ov_radians", "axis_angles"):
+        raise ValueError(f"unknown orientation type {kind}")
+    axis, th = _xyz(v), _number(v, "th")
+    if not axis.any():
+        raise ValueError(f"{kind} orientation has a zero axis")
+    if kind == "axis_angles":  # radians
+        return axis_angle(axis, th)
+    return ov_to_matrix(*axis, th if kind == "ov_degrees" else np.degrees(th))
 
 
 def matrix_to_ov(r: np.ndarray) -> tuple[float, float, float, float]:
@@ -89,11 +132,23 @@ class Capsule:
 
 
 @dataclass
+class LinkBox:
+    """A link's collision box, in the same frame as Capsule: centre (mm), rotation and half sizes (mm)."""
+
+    c: np.ndarray
+    r: np.ndarray
+    h: np.ndarray
+
+
+@dataclass
 class Link:
     name: str
-    translation: np.ndarray  # mm, in the parent joint's frame
+    translation: np.ndarray  # mm, in the frame before the link, which its shapes sit in
     rotation: np.ndarray
-    capsule: Capsule | None
+    group: int = 0  # joints before the link; links with no joint between them share one
+    capsules: list[Capsule] = field(default_factory=list)
+    boxes: list[LinkBox] = field(default_factory=list)
+    unchecked: bool = False  # it has a shape that can't be used
 
 
 @dataclass
@@ -105,32 +160,49 @@ class Joint:
 
 
 class Chain:
-    """A serial chain from an SVA kinematics file: link, joint, link, joint, ..., link."""
+    """A serial chain from an SVA kinematics file: links and revolute joints, each the only child of the
+    one before, ending in a link. ValueError for a file that can't be fully read."""
 
     def __init__(self, spec: dict):
-        links = {link["id"]: link for link in spec["links"]}
-        joints = {joint["id"]: joint for joint in spec["joints"]}
-        # Walk from the link whose parent is world.
-        order: list[dict] = []
-        cur = next(link for link in spec["links"] if link["parent"] == "world")
-        order.append(cur)
-        while True:
-            j = next((jt for jt in joints.values() if jt["parent"] == cur["id"]), None)
-            if j is None:
-                break
-            order.append(j)
-            cur = next(link for link in links.values() if link["parent"] == j["id"])
-            order.append(cur)
-        self.links: list[Link] = [self._link(item) for item in order[0::2]]
-        self.joints: list[Joint] = [
-            Joint(
-                j["id"],
-                np.array([j["axis"]["x"], j["axis"]["y"], j["axis"]["z"]], dtype=float),
-                np.radians(j["min"]),
-                np.radians(j["max"]),
-            )
-            for j in order[1::2]
-        ]
+        spec = _lower_keys(spec)
+        kind = spec.get("kinematic_param_type")
+        if kind not in (None, "", "SVA"):
+            raise ValueError(f"unsupported kinematic_param_type {kind}, only SVA is supported")
+        links, joints = spec.get("links") or [], spec.get("joints") or []
+        items = [(x, False) for x in links] + [(x, True) for x in joints]
+        for x, _ in items:
+            if not (isinstance(x.get("id"), str) and x["id"]):
+                raise ValueError(f"a link or joint has no id: {x}")
+            if not isinstance(x.get("parent"), (str, type(None))):
+                raise ValueError(f"{x['id']}: parent is not a name")
+        ids = {x["id"] for x, _ in items}
+        if len(ids) != len(items) or "world" in ids:
+            raise ValueError("link and joint ids must be unique and not 'world'")
+        children: dict = {}  # no parent is world to RDK
+        for item, is_joint in items:
+            children.setdefault(item.get("parent") or "world", []).append((item, is_joint))
+        self.links: list[Link] = []
+        self.joints: list[Joint] = []
+        cur, seen, is_joint = "world", set(), True
+        while cur in children:
+            if len(children[cur]) > 1:
+                raise ValueError(f"{cur} has more than one child, only serial arms are supported")
+            item, is_joint = children[cur][0]
+            cur = item["id"]
+            seen.add(cur)
+            try:
+                if is_joint:
+                    self.joints.append(self._joint(item))
+                else:
+                    self.links.append(self._link(item, len(self.joints)))
+            except (AttributeError, TypeError, ValueError) as e:  # the first two: a value of the wrong shape
+                raise ValueError(f"{'joint' if is_joint else 'link'} {cur}: {e}") from e
+        if unreached := ids - seen:
+            raise ValueError(f"{', '.join(sorted(unreached))}: not connected to world")
+        if is_joint:
+            raise ValueError(f"the chain ends in a joint ({cur}), not a link")
+        if (out := spec.get("output_frames")) and out != [cur]:  # RDK reports the pose of the frame named here
+            raise ValueError(f"output_frames is {out}, only the last link ({cur}) is supported")
         self.dof = len(self.joints)
 
     @classmethod
@@ -138,38 +210,49 @@ class Chain:
         return cls(json.loads(Path(path).read_text()))
 
     @staticmethod
-    def _link(item: dict) -> Link:
-        t = item["translation"]
-        trans = np.array([t["x"], t["y"], t["z"]], dtype=float)
-        rot = np.eye(3)
-        o = item.get("orientation")
-        if o:
-            v = o["value"]
-            rot = ov_to_matrix(v["x"], v["y"], v["z"], v.get("th", 0))
-        cap = None
-        g = item.get("geometry")
-        if g and "r" in g:
-            gt = g.get("translation", {})
-            center = np.array([gt.get("x", 0), gt.get("y", 0), gt.get("z", 0)], dtype=float)
-            gr = np.eye(3)
-            if "orientation" in g:
-                v = g["orientation"]["value"]
-                gr = ov_to_matrix(v["x"], v["y"], v["z"], v.get("th", 0))
-            half = max(g.get("l", 2 * g["r"]) / 2.0 - g["r"], 0.0)
-            axis = gr[:, 2] * half
-            cap = Capsule(center - axis, center + axis, float(g["r"]))
-        return Link(item["id"], trans, rot, cap)
+    def _joint(item: dict) -> Joint:
+        kind = item.get("type", "revolute")
+        if kind != "revolute":
+            raise ValueError(f"type is {kind}, only revolute joints are supported")
+        if item.get("mimic") is not None:
+            raise ValueError("mimic joints aren't supported")
+        axis = _xyz(item.get("axis"))
+        if not axis.any():
+            raise ValueError("zero axis")
+        return Joint(item["id"], axis, np.radians(_number(item, "min")), np.radians(_number(item, "max")))
+
+    @staticmethod
+    def _link(item: dict, group: int = 0) -> Link:
+        link = Link(item["id"], _xyz(item.get("translation")), orientation_matrix(item.get("orientation")), group)
+        for g in [item.get("geometry"), *(item.get("geometries") or [])]:
+            if g is None:
+                continue
+            x, y, z, r, l = (_number(g, k) for k in "xyzrl")
+            # RDK writes every size field, so the type decides, and the fields only when there is none
+            kind = g.get("type") or ("box" if x or y or z else "capsule" if l else "sphere")
+            center, rot = _xyz(g.get("translation")), orientation_matrix(g.get("orientation"))
+            if kind == "cylinder":  # flat ends: use the box around it
+                kind, x, y, z = "box", 2 * r, 2 * r, l
+            if kind == "box" and min(x, y, z) > 0:
+                link.boxes.append(LinkBox(center, rot, np.array([x, y, z]) / 2.0))
+            elif kind in ("capsule", "sphere") and r > 0:
+                axis = rot[:, 2] * (max(l / 2.0 - r, 0.0) if kind == "capsule" else 0.0)
+                link.capsules.append(Capsule(center - axis, center + axis, r))
+            else:
+                link.unchecked = True
+        return link
 
     def frames(self, q: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
         """World pose (R, p) of each link frame, base first; the last is the end effector."""
-        r, p = np.eye(3), np.zeros(3)
+        r, p, j = np.eye(3), np.zeros(3), 0
         out = []
-        for i, link in enumerate(self.links):
+        for link in self.links:
+            while j < link.group:
+                r = r @ axis_angle(self.joints[j].axis, q[j])
+                j += 1
             p = p + r @ link.translation
             r = r @ link.rotation
             out.append((r.copy(), p.copy()))
-            if i < self.dof:
-                r = r @ axis_angle(self.joints[i].axis, q[i])
         return out
 
     def fk(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -241,6 +324,8 @@ class Chain:
 
 # --- collision -------------------------------------------------------------------------------
 
+PLACEHOLDER_MM = 1.0  # a capsule or sphere this thin marks a frame; self_clearance doesn't count it
+
 
 @dataclass
 class Box:
@@ -308,6 +393,48 @@ def _segment_distances(p1: np.ndarray, q1: np.ndarray, p2: np.ndarray, q2: np.nd
     return np.linalg.norm((p1 + d1 * s[..., None]) - (p2 + d2 * t[..., None]), axis=-1)
 
 
+def box_gaps(
+    ca: np.ndarray, ra: np.ndarray, ha: np.ndarray, cb: np.ndarray, rb: np.ndarray, hb: np.ndarray
+) -> np.ndarray:
+    """Gap (mm) between boxes a[i] and b[i], given as centres (N,3), rotations (N,3,3) and half sizes (N,3),
+    which may be 0; negative means they overlap. It is the widest separation along a few axes. Any axis
+    gives a lower bound on the distance, so the result is never more than the true distance. It can read
+    a few mm low when the boxes are nearly parallel."""
+    fa, fb = ra.transpose(0, 2, 1), rb.transpose(0, 2, 1)  # face normals as rows
+    # Projecting back and forth closes in on the two nearest points. It is done in the boxes' own frames, on
+    # column vectors: there the nearest point of a box is a clamp, and b's frame to a's is m @ u_b + t.
+    m = fa @ rb
+    mt, t = m.transpose(0, 2, 1), fa @ (cb - ca)[..., None]
+    s = -(mt @ t)  # a's centre in b's frame
+    ea, eb = ha[..., None], hb[..., None]
+    u = s
+    for _ in range(20):
+        u_b = np.minimum(np.maximum(u, -eb), eb)
+        v_a = np.minimum(np.maximum(m @ u_b + t, -ea), ea)
+        u = mt @ v_a + s
+    x, y = ca + (ra @ v_a)[..., 0], cb + (rb @ u_b)[..., 0]
+    edges = np.cross(fa[:, :, None], fb[:, None, :]).reshape(-1, 9, 3)
+    axes = np.concatenate([fa, fb, edges, (y - x)[:, None]], axis=1)
+    n = np.linalg.norm(axes, axis=2)
+    ok = n > 1e-6  # shorter ones have no reliable direction
+    axes = axes / np.where(ok, n, 1.0)[..., None]
+    reach = lambda r, h: (np.abs(axes @ r) * h[:, None]).sum(axis=2)
+    gap = np.abs(np.einsum("nki,ni->nk", axes, cb - ca)) - reach(ra, ha) - reach(rb, hb)
+    return np.where(ok, gap, -np.inf).max(axis=1)
+
+
+def segments_as_boxes(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Segments a[i]b[i], (N,3) each, as boxes (c, r, h) of no width for box_gaps, z along the segment."""
+    d = b - a
+    length = np.linalg.norm(d, axis=1, keepdims=True)
+    z = np.where(length > 1e-12, d / np.where(length > 1e-12, length, 1.0), [0.0, 0.0, 1.0])
+    x = np.cross(z, np.where(np.abs(z[:, :1]) < 0.9, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]))
+    x /= np.linalg.norm(x, axis=1, keepdims=True)
+    h = np.zeros_like(d, dtype=float)
+    h[:, 2] = length[:, 0] / 2.0
+    return (a + b) / 2.0, np.stack([x, np.cross(z, x), z], axis=2), h
+
+
 @dataclass
 class CapsuleObstacle:
     """A capsule obstacle: segment a-b (mm, in the arm's base frame) and radius (mm)."""
@@ -330,71 +457,99 @@ class Scene:
     # the tool's capsules (a, b, radius mm) in the flange frame; when set they replace the single gripper capsule
     tool_capsules: list[tuple[np.ndarray, np.ndarray, float]] = field(default_factory=list)
 
-    def _arm_capsules(
+    def _arm_shapes(
         self, chain: Chain, q: np.ndarray, skip_links: tuple[str, ...]
-    ) -> list[tuple[str, np.ndarray, np.ndarray, float]]:
-        """(body, a, b, radius) in the base frame for every link capsule, then the tool's."""
+    ) -> tuple[list[tuple[str, np.ndarray, np.ndarray, float]], list[tuple[str, np.ndarray, np.ndarray, np.ndarray]]]:
+        """In the base frame: (body, a, b, radius) for every link capsule, then the tool's, and
+        (body, centre, rotation, half sizes) for every link box."""
+        caps, boxes = [], []
         frames = chain.frames(q)
-        caps: list[tuple[str, np.ndarray, np.ndarray, float]] = []
-        starts = [(np.eye(3), np.zeros(3))]
-        for i, (r, p) in enumerate(frames[:-1]):
-            starts.append((r @ axis_angle(chain.joints[i].axis, q[i]), p))
-        for (r, p), link in zip(starts, chain.links):
-            if link.capsule is None or link.name in skip_links:
+        for (r, p), link in zip(frames, chain.links):
+            if link.name in skip_links:
                 continue
-            c = link.capsule
-            caps.append((link.name, p + r @ c.a, p + r @ c.b, c.r))
+            r0 = r @ link.rotation.T  # the shapes sit in the frame before the link's own offset
+            p0 = p - r0 @ link.translation
+            caps += [(link.name, p0 + r0 @ c.a, p0 + r0 @ c.b, c.r) for c in link.capsules]
+            boxes += [(link.name, p0 + r0 @ bx.c, r0 @ bx.r, bx.h) for bx in link.boxes]
         r_ee, p_ee = frames[-1]
         if self.tool_capsules:
             caps += [("tool", p_ee + r_ee @ a, p_ee + r_ee @ b, rad) for a, b, rad in self.tool_capsules]
         else:
             caps.append(("tool", p_ee, p_ee + r_ee[:, 2] * self.gripper_length_mm, self.gripper_radius_mm))
-        return caps
+        return caps, boxes
 
     def self_clearance(self, chain: Chain, q: np.ndarray) -> tuple[float, str]:
         """Smallest surface gap (mm) between non-neighbouring bodies of the arm, and which two.
-        Bodies are the links with capsules, `skip_links` included, then the whole tool. Neighbours are next to
-        each other in the chain; the tool's is the last link with a capsule. ValueError if no two can be compared."""
-        names, a, b, rad = zip(*self._arm_capsules(chain, q, ()))
-        order = {link.name: k for k, link in enumerate(chain.links)}
-        tool = 1 + max((k for k, link in enumerate(chain.links) if link.capsule), default=-1)
+        Bodies are the links with boxes, or capsules of radius over PLACEHOLDER_MM, `skip_links` included,
+        then the whole tool, whatever its radius. Links with no joint between them are one body, and neighbours
+        are a joint apart; the tool's neighbour is the last link that is a body or is unchecked. ValueError if no two can be compared."""
         n_tool = len(self.tool_capsules) or 1  # the tool's come last
-        body = np.array([order[name] for name in names[:-n_tool]] + [tool] * n_tool)
-        i, j = np.nonzero(body[None, :] - body[:, None] > 1)  # each pair once, neighbours never
+        caps, boxes = self._arm_shapes(chain, q, ())
+        caps = [c for c in caps[:-n_tool] if c[3] > PLACEHOLDER_MM] + caps[-n_tool:]
+        names, a, b, rad = zip(*caps)
+        group = {link.name: link.group for link in chain.links}
+        solid = lambda link: link.boxes or any(c.r > PLACEHOLDER_MM for c in link.capsules)
+        # an unchecked link is no body, but it still holds the tool: without it the exempt neighbour moves up the arm
+        tool = 1 + max((link.group for link in chain.links if link.unchecked or solid(link)), default=-1)
+        body = [group[name] for name in names[:-n_tool]] + [tool] * n_tool + [group[bx[0]] for bx in boxes]
+        names += tuple(bx[0] for bx in boxes)  # bodies from len(a) on are boxes
+        body = np.array(body)
+        i, j = np.nonzero(body[None, :] - body[:, None] > 1)  # each pair once, earlier in the arm first
         if not len(i):
             raise ValueError("self-collision can't be checked: no two bodies to compare")
         a, b, rad = np.array(a), np.array(b), np.array(rad)
-        gap = _segment_distances(a[i], b[i], a[j], b[j]) - rad[i] - rad[j]
+        gap = np.empty(len(i))
+        boxed = (i >= len(a)) | (j >= len(a))
+        ci, cj = i[~boxed], j[~boxed]
+        gap[~boxed] = _segment_distances(a[ci], b[ci], a[cj], b[cj]) - rad[ci] - rad[cj]
+        if boxed.any():  # a capsule is its segment, a box of no width, less its radius
+            c, r, h = (np.concatenate(pair) for pair in zip(segments_as_boxes(a, b), list(zip(*boxes))[1:]))
+            rad = np.concatenate([rad, np.zeros(len(boxes))])
+            bi, bj = i[boxed], j[boxed]
+            gap[boxed] = box_gaps(c[bi], r[bi], h[bi], c[bj], r[bj], h[bj]) - rad[bi] - rad[bj]
         k = int(gap.argmin())
         return float(gap[k]), f"{names[i[k]]} and {names[j[k]]}"
 
     def clearances(
         self, chain: Chain, q: np.ndarray, skip: tuple[str, ...] = (), tool_only: tuple[str, ...] = ()
     ) -> dict[str, float]:
-        """Smallest surface clearance (mm) from each obstacle not in `skip`, over every link and
+        """Smallest surface clearance (mm) from each obstacle not in `skip`, over every link capsule and box and
         the gripper. Obstacle names are `component/geometry`; `skip` holds names or component names, as does
         `tool_only`: obstacles the tool is left out for, so only the links are measured."""
-        caps = [c[1:] for c in self._arm_capsules(chain, q, self.skip_links)]
+        caps, link_boxes = self._arm_shapes(chain, q, self.skip_links)
+        caps = [c[1:] for c in caps]
         n_tool = len(self.tool_capsules) or 1  # the tool's come last
 
         def listed(name: str, names: tuple[str, ...]) -> bool:
             return name in names or name.split("/")[0] in names
 
-        def closest(d: np.ndarray, obstacles: list) -> None:  # d: (obstacles, capsules)
-            for row, ob in zip(d, obstacles):
-                if listed(ob.name, tool_only):
-                    row[-n_tool:] = np.inf
-            out.update(zip((ob.name for ob in obstacles), d.min(axis=1).tolist()))
-
         a, b = np.array([c[0] for c in caps]), np.array([c[1] for c in caps])
         rad = np.array([c[2] for c in caps])
-        out = {}
         boxes = [bx for bx in self.boxes if not listed(bx.name, skip)]
-        if boxes:
-            closest(_segment_box_distances(a, b, boxes) - rad, boxes)
         obs = [cp for cp in self.capsules if not listed(cp.name, skip)]
+        rows = []  # (obstacles, capsules), boxes first
+        if boxes:
+            rows.append(_segment_box_distances(a, b, boxes) - rad)
         if obs:
             pa, pb = np.array([cp.a for cp in obs], float), np.array([cp.b for cp in obs], float)
-            d = _segment_distances(a[None], b[None], pa[:, None], pb[:, None]) - rad - np.array([cp.r for cp in obs])[:, None]
-            closest(d, obs)
-        return out
+            pr = np.array([cp.r for cp in obs])
+            rows.append(_segment_distances(a[None], b[None], pa[:, None], pb[:, None]) - rad - pr[:, None])
+        if not rows:
+            return {}
+        d = np.vstack(rows)
+        if link_boxes:
+            # every obstacle as (centre, rotation, half sizes, radius), in the rows' order
+            shapes = [(bx.p + bx.r @ (bx.lo + bx.hi) / 2.0, bx.r, (bx.hi - bx.lo) / 2.0, 0.0) for bx in boxes]
+            if obs:
+                shapes += zip(*segments_as_boxes(pa, pb), pr)
+            c_ob, r_ob, h_ob, rad_ob = map(np.array, zip(*shapes))
+            cl, rl, hl = map(np.array, list(zip(*link_boxes))[1:])
+            n = len(link_boxes)
+            i, j = np.repeat(np.arange(len(shapes)), n), np.tile(np.arange(n), len(shapes))
+            gap = box_gaps(cl[j], rl[j], hl[j], c_ob[i], r_ob[i], h_ob[i]).reshape(len(shapes), n)
+            d = np.hstack([gap - rad_ob[:, None], d])  # the tool's columns stay last
+        names = [ob.name for ob in (*boxes, *obs)]
+        for row, name in zip(d, names):
+            if listed(name, tool_only):
+                row[-n_tool:] = np.inf
+        return dict(zip(names, d.min(axis=1).tolist()))

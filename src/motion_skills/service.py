@@ -68,7 +68,10 @@ class MachineState:
         fmt, data = reply[0], reply[1]
         if fmt == KinematicsFileFormat.KINEMATICS_FILE_FORMAT_URDF:
             raise SkillError("URDF kinematics not supported yet")
-        return Chain(json.loads(data))
+        try:
+            return Chain(json.loads(data))
+        except ValueError as e:
+            raise SkillError(f"can't read this arm's kinematics: {e}") from e
 
     async def joints(self) -> np.ndarray:
         return np.radians(list((await self.arm.get_joint_positions()).values))
@@ -351,7 +354,8 @@ class Runner:
             return {"ok": False, "error": str(e)}
         except Exception as e:  # ordinary errors come back as results; CancelledError isn't one
             return {"ok": False, "error": f"{type(e).__name__}: {e}"}
-        out = {**p.summary(), "goal": found, "tool": tool_note}
+        out = {**p.summary(), "goal": found, "tool": tool_note,
+               "unchecked_links": [link.name for link in chain.links if link.unchecked]}
         if not move or not p.ok:
             return out
         out["plan_ms"] = round((time.perf_counter() - t_start) * 1000, 2)
