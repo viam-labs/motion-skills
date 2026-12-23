@@ -461,7 +461,7 @@ requires-dist = [
     { name = "movement-primitives", specifier = ">=0.9" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "pytransform3d", specifier = ">=3.6" },
-    { name = "viam-sdk", specifier = ">=0.86.0" },
+    { name = "viam-sdk", specifier = ">=0.86.1" },
 ]
 
 [package.metadata.requires-dev]
