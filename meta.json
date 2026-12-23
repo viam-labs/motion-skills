@@ -1,6 +1,6 @@
 {
  "module_id": "viam-labs:motion-skills",
- "visibility": "private",
+ "visibility": "public",
  "url": "https://github.com/viam-labs/motion-skills",
  "description": "Teach an arm a motion by demonstration, then plan, check and replay it at a new goal (experimental)",
  "models": [
