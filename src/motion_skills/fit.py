@@ -55,16 +55,24 @@ def still(samples: list[dict]) -> list[bool]:
     return out
 
 
-def split(samples: list[dict], n_motion: int) -> list[list[dict]]:
+def split(samples: list[dict], n_motion: int, use: list[list[int]] | None = None) -> list[list[dict]]:
     """Group by phase (in order), check the count, trim still samples from the start of the first and the
-    end of the last phase."""
+    end of the last phase. use: per motion segment, the phase indices it is fit from (concatenated in order;
+    unlisted phases are dropped) instead of one phase each."""
     phases: list[list[dict]] = []
     for s in sorted(samples, key=lambda s: s["t"]):
         if not phases or phases[-1][-1]["phase"] != s["phase"]:
             phases.append([])
         phases[-1].append(s)
-    if len(phases) != n_motion:
-        raise FitError(f"the recording has {len(phases)} phases but the layout has {n_motion} motion segments")
+    if use is None:
+        if len(phases) != n_motion:
+            raise FitError(f"the recording has {len(phases)} phases but the layout has {n_motion} motion segments")
+    else:
+        use = [[int(i) for i in u] for u in use]  # an exported layout has whole floats
+        for i in (i for u in use for i in u):
+            if i >= len(phases):
+                raise FitError(f"phase {i} is out of range: the recording has {len(phases)} phases")
+        phases = [[x for i in u for x in phases[i]] for u in use]
     first, last = still(phases[0]), still(phases[-1])
     i0 = next((i for i, st in enumerate(first) if not st), len(first))
     i1 = len(last) - next((i for i, st in enumerate(reversed(last)) if not st), len(last))
@@ -128,6 +136,7 @@ class Demo:
     goal: tuple  # (R, p) of the goal in the arm's base frame
     params: dict = field(default_factory=dict)
     sequence: str = ""
+    first: dict = field(default_factory=dict)  # the first reading (props: prop_<name>_x/y/z)
 
 
 @dataclass
@@ -239,11 +248,20 @@ def prepare(like: dict, demo: Demo) -> dict[str, Part]:
     """One demonstration -> {segment name: Part}, for every motion segment of like."""
     _check_params(like, demo.params)
     motion = [s for s in like["segments"] if s["kind"] != "gripper"]
+    via = None
+    if like.get("via"):
+        keys = [f"prop_{like['via']['prop']}_{a}" for a in "xyz"]
+        if any(k not in demo.first for k in keys):
+            raise FitError(f"the recording has no {keys[0][:-1]}x/y/z (the skill's via prop)")
+        xyz = [demo.first[k] for k in keys]
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and np.isfinite(v) for v in xyz):
+            raise FitError(f"{keys[0][:-1]}x/y/z (the skill's via prop) must be finite numbers, not {xyz}")
+        via = (demo.goal[0], np.array(xyz, float))
+    use = [s["phases"] for s in motion] if all(s.get("phases") is not None for s in motion) else None
     try:
-        phases = iter(split(demo.samples, len(motion)))
+        phases = iter(split(demo.samples, len(motion), use))
     except FitError as e:
         raise FitError(f"{e} ({', '.join(s['name'] for s in motion)})") from None
-    rg, pg = demo.goal
     parts = {}
     for ls in motion:
         ph = next(phases)
@@ -252,6 +270,7 @@ def prepare(like: dict, demo: Demo) -> dict[str, Part]:
         except FitError as e:
             raise FitError(f"{ls['name']}: {e}") from None
         press = float((ls.get("contact") or {}).get("press_mm", 0.0))
+        rg, pg = via if ls.get("frame") == "via" else demo.goal
         part = Part(samples=len(ph))
         if ls["kind"] == "replay":
             if not press:  # a pressed replay keeps like's analytic descent
@@ -261,7 +280,7 @@ def prepare(like: dict, demo: Demo) -> dict[str, Part]:
             part.fit_error_mm = _err_mm(part.fit, p)
         else:
             if ls["fit"]["type"] != "position":
-                raise FitError(f"{ls['name']}: a goal-frame dmp must be a position fit")
+                raise FitError(f"{ls['name']}: a goal- or via-frame dmp must be a position fit")
             pgf = (p - pg) @ rg  # rg.T @ (p - pg), row-wise
             ov = matrix_to_ov(rg.T @ r[len(r) // 2])
             if press:  # contact tilts the recorded tool: like's pressed z (incl. press_mm) and orientation hold
@@ -305,6 +324,8 @@ def combine(like: dict, demos: list[dict[str, Part]], name: str, sequences: list
     skill = {"format": like["format"], "name": name, "goal": copy.deepcopy(like.get("goal", {})),
              "params": copy.deepcopy(like.get("params", {})), "segments": segs,
              "demo": {"sequences": list(sequences), "like": like["name"]}}
+    if like.get("via"):
+        skill["via"] = copy.deepcopy(like["via"])
     from_dict(skill)  # raises SkillError when the result isn't a valid skill
     return skill, report
 
@@ -315,4 +336,5 @@ def fit_demos(like: dict, demos: list[Demo], name: str):
 
 def fit_skill(like: dict, samples: list[dict], goal, params: dict, name: str, sequence: str):
     """M2's one-recording fit: fit_demos with one demonstration."""
-    return fit_demos(like, [Demo(samples, goal, params, sequence)], name)
+    first = min(samples, key=lambda s: s["t"], default={})
+    return fit_demos(like, [Demo(samples, goal, params, sequence, first)], name)

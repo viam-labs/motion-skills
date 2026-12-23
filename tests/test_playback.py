@@ -99,3 +99,26 @@ async def test_settle_when_is_moving_unimplemented():
     grip = NoMoving([0.0199])
     await play(Plan([Step("gripper", "g", action="open")]), FakeArm(), grip, waypoint_ms=20)
     assert grip.calls == ["open"]
+
+
+async def test_grab_settle(monkeypatch):
+    log = []
+    real = asyncio.sleep
+
+    async def fake_sleep(s):
+        log.append(("sleep", s))
+        await real(0)
+
+    class Grip(FakeGripper):
+        async def grab(self, **kw):
+            log.append(("grab",))
+            return await super().grab()
+
+        async def open(self, **kw):
+            log.append(("open",))
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    p = Plan([Step("gripper", "g", action="grab"), Step("gripper", "o", action="open")])
+    await play(p, FakeArm(), Grip([0.0199]), waypoint_ms=20, grab_settle_s=0.2)
+    assert log[0] == ("sleep", 0.2) and log[1] == ("grab",)
+    assert log[log.index(("open",)) - 1] != ("sleep", 0.2)

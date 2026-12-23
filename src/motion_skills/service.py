@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any, ClassVar, Mapping, Sequence
 
@@ -52,7 +53,7 @@ class MachineState:
             raise RuntimeError("the module has no parent connection yet")
         return MODULE.parent
 
-    async def _base(self):
+    async def base_pose(self):
         """World -> base: (R, p) of the base in world."""
         t = await self.parent.transform_pose(PoseInFrame(reference_frame=f"{self.arm_name}_origin", pose=Pose(o_z=1)), "world")
         return _pose_rp(t.pose)
@@ -112,7 +113,7 @@ class MachineState:
                 else:
                     raise SkillError(f"{label}: {which} obstacles aren't supported (boxes and capsules only)")
         if floor_z_mm is not None:
-            rb, pb = await self._base()  # base in world: world z -> base frame
+            rb, pb = await self.base_pose()  # base in world: world z -> base frame
             big = 5000.0
             # a floor box in world, expressed in the base frame
             boxes.append(Box("floor", np.array([-big, -big, floor_z_mm - 100.0]), np.array([big, big, floor_z_mm]),
@@ -296,6 +297,7 @@ class Runner:
             return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
     async def _go(self, req: Mapping[str, Any], move: bool) -> dict:
+        t_start = time.perf_counter()
         try:
             if "skill" not in req:
                 raise SkillError(f"plan/run needs a skill (have {sorted(self.skills)})")
@@ -304,6 +306,17 @@ class Runner:
                 raise SkillError(f"unknown skill {req.get('skill')!r}; have {sorted(self.skills)}")
             params = resolve_params(skill, req.get("params", {}))
             goal, owner, found = await self._goal(req.get("goal", {}))
+            via = None
+            if skill.via is not None:
+                if "via" not in req:
+                    raise SkillError(f"{skill.name} needs a via ({skill.via['prop']}): pass via {{pose, frame}}")
+                pose = req["via"].get("pose") if isinstance(req["via"], Mapping) else None
+                if not isinstance(pose, Mapping) or not all(
+                        isinstance(n, (int, float)) and not isinstance(n, bool) and math.isfinite(n) for n in pose.values()):
+                    raise SkillError(f"via must be {{pose, frame}} with finite numbers in pose, not {req['via']!r}")
+                via, _ = await self.state.goal_pose(req["via"])
+            elif "via" in req:
+                raise SkillError(f"{skill.name} takes no via")
             chain, q0 = await self.state.chain(), await self.state.joints()
             scene = await self.state.obstacles(self.config.get("obstacles", []), self.config.get("floor_z_mm", 0))
             if "tool" in self.config:
@@ -317,7 +330,7 @@ class Runner:
                 scene.tool_capsules = caps
                 tool_note = f"gripper geometries ({len(caps)} capsules)"
             scene.skip_links = tuple(self.config.get("skip_links", ("base_link", "shoulder_link")))
-            p = await asyncio.to_thread(plan, chain, q0, skill, params, goal, scene, owner, self.limits())
+            p = await asyncio.to_thread(plan, chain, q0, skill, params, goal, scene, owner, self.limits(), via)
         except goal_mod.GoalError as e:
             return {"ok": False, "failed": [{"check": "goal", "segment": None, "t_s": 0, "detail": str(e)}], "error": str(e)}
         except SkillError as e:
@@ -327,8 +340,11 @@ class Runner:
         out = {**p.summary(), "goal": found, "tool": tool_note}
         if not move or not p.ok:
             return out
+        out["plan_ms"] = round((time.perf_counter() - t_start) * 1000, 2)
         try:
-            played = await play(p, self.arm, self.gripper, float(self.config.get("playback", {}).get("waypoint_ms", 20)))
+            pb = self.config.get("playback", {})
+            played = await play(p, self.arm, self.gripper, float(pb.get("waypoint_ms", 20)),
+                                grab_settle_s=float(pb.get("grab_settle_s", 0.0)))
         except asyncio.CancelledError:
             await self._safe_stop()
             raise
@@ -379,11 +395,13 @@ class DmpSkills(Generic, EasyResource):
         if "tool" in a and not {"length_mm", "radius_mm"} <= set(a["tool"]):
             raise ValueError("tool needs length_mm and radius_mm")
         nums = [("tool." + k, v) for k, v in a.get("tool", {}).items() if k in ("length_mm", "radius_mm")]
-        nums += [("playback." + k, v) for k, v in a.get("playback", {}).items() if k in ("waypoint_ms", "max_joint_deg_s")]
+        nums += [("playback." + k, v) for k, v in a.get("playback", {}).items() if k in ("waypoint_ms", "max_joint_deg_s", "grab_settle_s")]
         nums += [("min_clearance_mm", a["min_clearance_mm"])] if "min_clearance_mm" in a else []
         for key, v in nums:
             if isinstance(v, bool) or not isinstance(v, (int, float)):
                 raise ValueError(f"{key} must be a number")
+            if key == "playback.grab_settle_s" and not 0 <= v < math.inf:  # NaN fails both
+                raise ValueError(f"{key} must be finite and not negative")
         skills = {name: load(path) for name, path in a.get("skills", {}).items()}  # fails the config on a bad file
         if any(s.needs_gripper for s in skills.values()) and not a.get("gripper"):
             raise ValueError("a configured skill has gripper segments: gripper is required")

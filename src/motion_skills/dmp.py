@@ -58,7 +58,7 @@ def rollout(fit: dict, start=None, end=None, scale=(1.0, 1.0, 1.0), duration_s: 
     T = float(duration_s or fit["duration_s"])
     if fit["type"] == "position":
         s = np.asarray(scale, dtype=float)
-        dmp = DMP(n_dims=3, execution_time=fit["duration_s"], dt=DT, n_weights_per_dim=fit["n_weights"])
+        dmp = DMP(n_dims=3, execution_time=fit["duration_s"], dt=DT, n_weights_per_dim=int(fit["n_weights"]))
         dmp.forcing_term.weights_ = np.array(fit["weights"]) * s[:, None]
         dmp.execution_time_ = T  # the setter rebuilds the forcing term and keeps the weights
         y0 = np.asarray(start, float) if start is not None else np.array(fit["start"]) * s
@@ -69,7 +69,7 @@ def rollout(fit: dict, start=None, end=None, scale=(1.0, 1.0, 1.0), duration_s: 
         return y, [r] * len(y)
     if tuple(scale) != (1.0, 1.0, 1.0):
         raise ValueError("cartesian segments don't scale")
-    dmp = CartesianDMP(execution_time=fit["duration_s"], dt=DT, n_weights_per_dim=fit["n_weights"])
+    dmp = CartesianDMP(execution_time=fit["duration_s"], dt=DT, n_weights_per_dim=int(fit["n_weights"]))
     dmp.forcing_term_pos.weights_ = np.array(fit["weights"]["pos"])
     dmp.forcing_term_rot.weights_ = np.array(fit["weights"]["rot"])
     dmp.execution_time_ = T

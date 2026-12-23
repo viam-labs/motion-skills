@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -31,6 +32,7 @@ def parse(argv=None):
     ap.add_argument("--sequences_file")
     ap.add_argument("--binary_data_file")
     ap.add_argument("--like", required=True)
+    ap.add_argument("--method", type=kit_args.unquote, choices=["dmp"], default="dmp")
     ap.add_argument("--skill", required=True)
     ap.add_argument("--recorder", default="recorder")
     a, unknown = ap.parse_known_args(argv)
@@ -47,6 +49,7 @@ def train(tabular: str, out: Path, like_name: str, name: str, recorder: str) -> 
     if not NAME.fullmatch(like_name) or not path.is_file():
         raise FitError(f"unknown like {like_name!r}; have {sorted(p.stem for p in SKILLS.glob('*.json'))}")
     like = json.loads(path.read_text())
+    t0 = time.perf_counter()
     demos, skipped = load(tabular, recorder)
     parts, used = [], []
     for d in demos:
@@ -65,10 +68,11 @@ def train(tabular: str, out: Path, like_name: str, name: str, recorder: str) -> 
     report = {"skill": name, "like": like_name, "sequences": used, "skipped": skipped, "segments": segments}
     out.mkdir(parents=True, exist_ok=True)
     (out / "skill.json").write_text(json.dumps(skill, indent=1))
+    report["fit_s"] = time.perf_counter() - t0
     (out / "report.json").write_text(json.dumps(report, indent=1))
     rows = [{"fit_error_mm": float(np.mean(s["fit_error_mm"])) if s.get("fit_error_mm") else None,
              "spread_mm": s.get("spread_mm")} for s in segments]
-    # The kit drops None: fit_error_mm lists dmp segments, spread_mm goal-frame segments, in layout order.
+    # The kit drops None: fit_error_mm lists dmp segments, spread_mm goal- and via-frame segments, in layout order.
     write_model_metrics(out, rows, ("fit_error_mm", "spread_mm"))
     return report
 

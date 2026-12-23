@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Any, ClassVar, Mapping, Sequence
 
 import numpy as np
@@ -21,14 +22,28 @@ from .fit import GOAL_KEYS
 from .kinematics import matrix_to_ov
 
 
-async def reading(arm, gripper, phase: int, extra=None) -> dict:
+ALIAS = re.compile(r"[a-z][a-z0-9_]{0,31}")
+
+
+async def reading(arm, gripper, phase: int, extra=None, world=None, props=None, base=None) -> dict:
+    """props: alias -> the world's prop name; each adds prop_<alias>_x/y/z in mm (a failed read fails the reading),
+    in the arm's base frame when base, its (R, p) in world, is given."""
+    props = props or {}
     calls = [arm.get_end_position(), arm.get_joint_positions()] + ([gripper.is_holding_something()] if gripper else [])
-    pose, joints, *held = await asyncio.gather(*calls)
+    calls += [world.do_command({"command": "get_prop_pose", "prop": n}) for n in props.values()]
+    pose, joints, *rest = await asyncio.gather(*calls)
+    held, poses = rest[:len(rest) - len(props)], rest[len(rest) - len(props):]
     out = {k: float(getattr(pose, k)) for k in ("x", "y", "z", "o_x", "o_y", "o_z", "theta")}
     out.update({f"j{i}": float(v) for i, v in enumerate(joints.values)})
     if held and "jaw" in (held[0].meta or {}):
         out["jaw"] = float(held[0].meta["jaw"])
     out["phase"] = phase
+    for alias, r in zip(props, poses):
+        x, y, z = r["pose"]["position"]
+        v = np.array([x, y, z], dtype=float) * 1000
+        if base is not None:
+            v = base[0].T @ (v - base[1])
+        out.update({f"prop_{alias}_{ax}": float(n) for ax, n in zip("xyz", v)})
     out.update(extra or {})
     return out
 
@@ -38,12 +53,13 @@ class Marks:
         self.phase = 0
         self.goal: list[float] | None = None  # pose in the arm's base frame: x y z o_x o_y o_z theta
         self.params: dict[str, float] = {}
+        self.base = None  # cached (R, p) of the arm's base in world, for the prop columns
 
     def do(self, command: Mapping[str, Any]) -> dict:
         if "mark" in command:
             self.phase += 1
         elif "reset" in command:
-            self.phase, self.goal, self.params = 0, None, {}
+            self.phase, self.goal, self.params, self.base = 0, None, {}, None
         else:
             return {"error": f"unknown command {sorted(command)}: use mark, reset, goal or params"}
         return {"phase": self.phase}
@@ -73,7 +89,19 @@ class Recorder(Sensor, EasyResource):
         a = struct_to_dict(config.attributes)
         if not a.get("arm"):
             raise ValueError("arm is required")
-        return [a["arm"]] + ([a["gripper"]] if a.get("gripper") else []), []
+        deps = [a["arm"]] + ([a["gripper"]] if a.get("gripper") else [])
+        if "props" in a:
+            p = a["props"]
+            poses = p.get("poses") if isinstance(p, Mapping) else None
+            if not isinstance(p, Mapping) or not p.get("world"):
+                raise ValueError("props.world is required")
+            if not isinstance(poses, Mapping) or not poses:
+                raise ValueError("props.poses must map aliases to prop names")
+            for alias, name in poses.items():
+                if not ALIAS.fullmatch(alias) or not isinstance(name, str) or not name:
+                    raise ValueError(f"props.poses: bad alias {alias!r} (lowercase letters, digits, _; max 32) or prop name")
+            deps.append(p["world"])
+        return deps, []
 
     def reconfigure(self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]) -> None:
         a = struct_to_dict(config.attributes)
@@ -81,9 +109,17 @@ class Recorder(Sensor, EasyResource):
         self.arm_name = a["arm"]
         self.arm: Arm = deps[a["arm"]]
         self.gripper: Gripper | None = deps.get(a.get("gripper", ""))
+        p = a.get("props")
+        self.world, self.props = (deps[p["world"]], dict(p["poses"])) if p else (None, {})
+        self.marks.base = None
 
     async def get_readings(self, *, extra=None, timeout=None, **kwargs) -> Mapping[str, SensorReading]:
-        return await reading(self.arm, self.gripper, self.marks.phase, self.marks.extra())
+        base = self.marks.base
+        if self.props and base is None:  # read once, not on every 50 Hz capture
+            from . import service  # at call time, as in _set
+
+            base = self.marks.base = await service.MachineState(self.arm, self.arm_name).base_pose()
+        return await reading(self.arm, self.gripper, self.marks.phase, self.marks.extra(), self.world, self.props, base)
 
     async def do_command(self, command: Mapping[str, Any], *, timeout=None, **kwargs) -> Mapping[str, Any]:
         if "goal" in command or "params" in command:
@@ -112,7 +148,7 @@ class Recorder(Sensor, EasyResource):
             goal = [*map(float, pg), *map(float, matrix_to_ov(rg))]
             if not np.isfinite(goal).all():
                 raise ValueError("goal pose must be finite numbers")
-            self.marks.goal = goal
+            self.marks.goal, self.marks.base = goal, None
         if params is not None:
             self.marks.params = {k: float(v) for k, v in params.items()}
         return {"phase": self.marks.phase, **self.marks.extra()}

@@ -81,11 +81,12 @@ class PlaybackError(RuntimeError):
         self.segments = segments
 
 
-async def play(plan: Plan, arm, gripper, waypoint_ms: float, settle_timeout_s: float = 3.0) -> dict:
+async def play(plan: Plan, arm, gripper, waypoint_ms: float, settle_timeout_s: float = 3.0,
+               grab_settle_s: float = 0.0) -> dict:
     out: dict = {"moves": [], "warnings": []}
     for group in moves(plan.steps):
         try:
-            await _play_group(group, arm, gripper, waypoint_ms, settle_timeout_s, out)
+            await _play_group(group, arm, gripper, waypoint_ms, settle_timeout_s, out, grab_settle_s)
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001 - name the segment that failed
@@ -93,10 +94,12 @@ async def play(plan: Plan, arm, gripper, waypoint_ms: float, settle_timeout_s: f
     return out
 
 
-async def _play_group(group, arm, gripper, waypoint_ms, settle_timeout_s, out) -> None:
+async def _play_group(group, arm, gripper, waypoint_ms, settle_timeout_s, out, grab_settle_s=0.0) -> None:
     first = group[0]
     if first.kind == "gripper":
         if first.action == "grab":
+            if grab_settle_s > 0:  # let the arm settle before the jaws close
+                await asyncio.sleep(grab_settle_s)
             await gripper.grab()
             await settle(gripper, settle_timeout_s)
             if not (await gripper.is_holding_something()).is_holding_something:

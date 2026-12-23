@@ -84,6 +84,12 @@ async def test_run_plays_in_order():
     assert [m["segments"] for m in out["moves"]] == [["approach", "press", "wipe"]]
 
 
+async def test_dmp_run_reports_plan_ms():
+    out = await runner().do({"run": {"skill": "wipe_patch", "goal": GOAL, "params": {"w_mm": 300}}})
+    assert out["ok"], out
+    assert out["plan_ms"] >= 0 and "moves" in out
+
+
 async def test_run_refuses_on_a_failed_check():
     table = Box("table/top", REF["wipe/goal_p"] + [-100, -300, -200], REF["wipe/goal_p"] + [500, 300, 0])
     r = runner(FakeState(Scene([table], gripper_length_mm=20, gripper_radius_mm=50)))
@@ -304,6 +310,13 @@ def test_validate_config_types():
             svc_mod.DmpSkills.validate_config(_cfg(**extra))
     with pytest.raises(ValueError, match="tool.length_mm must be a number"):
         svc_mod.DmpSkills.validate_config(_cfg(tool={"length_mm": "a", "radius_mm": 1}))
+
+
+def test_validate_config_grab_settle_s():
+    svc_mod.DmpSkills.validate_config(_cfg(playback={"grab_settle_s": 0.2}))
+    for bad in (-0.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="playback.grab_settle_s"):
+            svc_mod.DmpSkills.validate_config(_cfg(playback={"grab_settle_s": bad}))
 
 
 # --- the tool's shape

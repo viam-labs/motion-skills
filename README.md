@@ -13,8 +13,14 @@ This is milestone 3 of 4:
 3. **M3 (this repo):** a training job that averages several demonstrations, delivered as an ML model package.
 4. M4: a real UR arm.
 
-Two skills ship in `skills/`: `drawer_open` (goal frame: a cabinet) and `wipe_patch` (goal frame: a
-table; params `w_mm` 100 to 400 and `h_mm` 100 to 300, demo 200 x 200).
+Three skills ship in `skills/`: `drawer_open` (goal frame: a cabinet), `wipe_patch` (goal frame: a
+table; params `w_mm` 100 to 400 and `h_mm` 100 to 360, demo 200 x 200) and `pick_place` (goal frame: a
+pad; it also needs a `via`, the position of the block to pick, see Via frame).
+
+`pick_place` was demonstrated on a simulated xArm6 with the G2 gripper (gripper frame 176.3 mm from the
+flange). Its flange heights are for that arm and gripper, so another gripper needs its own demonstrations.
+It was proven with `grab_settle_s` 1.0, `min_clearance_mm` 2, `floor_z_mm` 80 and `skip_links`
+`["base", "base_top"]`, which are not the defaults. `via` is the block's centre.
 
 ## Config
 
@@ -29,7 +35,8 @@ Sim configs are in [`examples/`](examples): `sim-drawers.json` and `sim-wipe.jso
 | `obstacles` | Names of components or services whose `GetGeometries` are obstacles (boxes and capsules only). |
 | `floor_z_mm` | World z of the floor, default 0. |
 | `min_clearance_mm` | Smallest allowed clearance, default 10. |
-| `playback` | `waypoint_ms` (default 20) and `max_joint_deg_s` (default 60). A segment faster than the cap is retimed. |
+| `playback` | `waypoint_ms` (default 20), `max_joint_deg_s` (default 60) and `grab_settle_s` (default 0). A segment faster than the cap is retimed. `grab_settle_s` waits that many seconds before each gripper `grab`, so the arm settles first. It must be finite and not negative. |
+| `skip_links` | Arm links left out of the clearance check. Default `["base_link", "shoulder_link"]` (UR5e names). On the xArm6 set `["base", "base_top"]`. |
 | `vision` | Vision services a visual goal may use. They are dependencies. |
 | `recorder` | The recorder sensor's name. Required for `fit`. |
 | `tool` | Optional `{length_mm, radius_mm}`: one capsule for the tool, instead of the gripper's geometries. |
@@ -49,10 +56,11 @@ can't be met or a plan that fails its checks, a `failed` list of `{check, segmen
 {"skills": {}}
 ```
 ```json
-{"drawer_open": {"goal": {"frame_hint": "cabinet"}, "params": {}, "segments": ["reach", "move_in", "grab", "pull", "release", "retreat"]},
+{"drawer_open": {"goal": {"frame_hint": "cabinet"}, "params": {}, "segments": ["reach", "move_in", "grab", "pull", "release", "retreat"],
+                 "via": null, "source": "config"},
  "wipe_patch": {"goal": {"frame_hint": "table"},
-                "params": {"w_mm": {"min": 100, "max": 400, "demo": 200}, "h_mm": {"min": 100, "max": 300, "demo": 200}},
-                "segments": ["grab", "approach", "press", "wipe", "release"]}}
+                "params": {"w_mm": {"min": 100, "max": 400, "demo": 200}, "h_mm": {"min": 100, "max": 360, "demo": 200}},
+                "segments": ["grab", "approach", "press", "wipe", "release"], "via": null, "source": "config"}}
 ```
 
 **`plan`** plans and checks the rollout without moving.
@@ -73,7 +81,16 @@ can't be met or a plan that fails its checks, a `failed` list of `{check, segmen
 run of consecutive arm segments, gripper segments between them. It returns the plan result plus
 `moves` (per move: `segments`, `duration_s`, `end_error_mm`) and `warnings`. A plan that fails is not
 played. A failure mid-run stops the arm and returns `ok: false`, `error` and `segments`. One run at a
-time: a second returns `a run is in progress`. Same arguments as `plan`.
+time: a second returns `a run is in progress`. Same arguments as `plan`. A `run` that played also returns
+`plan_ms`, the time from the request to the start of playback.
+
+**Via frame.** A skill with a top-level `"via": {"prop": "<name>"}`, like `pick_place`, has segments with
+`"frame": "via"`. They sit on a second pose, such as where an object is. `plan` and `run` then require a
+`via` field next to `goal`, a pose in a frame: `"via": {"pose": {...}, "frame": "..."}`, where `frame`
+defaults to `world`. It takes a pose only, not a visual goal. Missing coordinates default to 0, like a
+goal's. A missing `pose`, or a value in it that is not a finite number, is refused with an error. A skill without `via` refuses the field. Only the
+via's position is used: the via frame is the goal's rotation at the via position, and a rotation in the
+`via` request is ignored.
 
 **`stop`** cancels a run and stops the arm. Returns `{"ok": true}`. The run in progress returns
 `{"ok": false, "error": "stopped"}`.
@@ -101,6 +118,7 @@ time: a second returns `a run is in progress`. Same arguments as `plan`.
 |---|---|
 | `arm` | Required. The arm component's name. |
 | `gripper` | The gripper's name. Without it, readings have no `jaw`. |
+| `props` | Optional `{"world": "<mujoco-sim world component>", "poses": {"<alias>": "<prop name>"}}`. Aliases match `[a-z][a-z0-9_]{0,31}`. The world is a dependency. Positions are recorded in the arm's base frame. A failed prop read, or a failed read of the arm base's pose, fails the reading. |
 
 `Readings` returns one flat map of numbers:
 
@@ -109,6 +127,7 @@ time: a second returns `a run is in progress`. Same arguments as `plan`.
 | `x`, `y`, `z`, `o_x`, `o_y`, `o_z`, `theta` | The flange pose: mm and an orientation vector, in the arm's base frame. |
 | `j0`, `j1`, ... | The joint positions, one per joint, in degrees. |
 | `jaw` | The gripper's `jaw` meta, when it has one. |
+| `prop_<alias>_x`, `_y`, `_z` | With `props`: that prop's position from the world's `get_prop_pose`, in mm, in the arm's base frame. The recorder reads the base's pose once and keeps it until `reset`, a `goal` or a reconfigure. |
 | `phase` | The mark counter. |
 
 It takes two DoCommands. Each returns `{"phase": n}`.
@@ -182,7 +201,7 @@ To record a demonstration:
 
 `fit` matches phases to the motion segments (`dmp` and `replay`) of the skill named in `like`, in order.
 Gripper segments are not phases. The counts must match, so put one mark at each boundary between motion
-segments:
+segments (`pick_place` differs, see below):
 
 - **drawer** (4 phases: reach, move_in, pull, retreat): a mark after reach, after move_in, and after
   pull, just before the jaw opens.
@@ -192,9 +211,21 @@ segments:
 The sim scripts do this: `record_demo.py` and `record_wipe.py` in the viam-mujoco-sim repo's
 `examples/dmp`, with `--capture capture --recorder recorder`.
 
+A segment may carry `"phases": [i, ...]`: the recorded phases it is fit from, counted from 0 and joined in
+order. The indices must be strictly increasing, and a gap between two listed phases of one segment is bridged:
+the positions are interpolated across it. Unlisted phases are dropped, and a recording may have more phases than
+are listed. Either every motion segment has `phases` or none does. `pick_place` uses them:
+
+| Phase | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|---|---|
+| Segment | dropped | `reach` | `descend` | dropped (grab) | `lift` | `transfer` | `lower` | dropped (release) | `leave` |
+
+So a `pick_place` recording needs 8 marks. It also needs the block's position: give the recorder `props`
+with the alias `block`, the skill's via prop. The position in the first reading is the demonstration's via.
 ## Fitting
 
 **`fit`** reads a recorded sequence, fits a skill from it and saves it. The skill is playable at once.
+It works with `pick_place` too: `like` is `pick_place`, `goal` is the pad, and the via comes from the recording.
 
 Drawer:
 
@@ -223,8 +254,8 @@ The result, for `drawer_rec`:
 
 `samples` is the number of recorded samples in the phase, after trimming. `fit_error_mm` is for `dmp`
 segments only: the largest distance between the DMP's rollout and the recording. Both are lists with one entry
-per demonstration, so a `fit` from one sequence has one entry. Segments in the goal frame also report
-`spread_mm` (see below). The saved skill's `demo` field is `{"sequences": [...], "like": "..."}`.
+per demonstration, so a `fit` from one sequence has one entry. Segments in the goal or via frame also
+report `spread_mm` (see below), except a pressed `replay`. The saved skill's `demo` field is `{"sequences": [...], "like": "..."}`.
 
 Rules:
 
@@ -242,7 +273,7 @@ Rules:
 - If the data hasn't synced (no samples, or the last sample more than 1 s before the sequence's end),
   `fit` returns an error and says how far behind it is. Try again later.
 - If the phase count differs from the motion-segment count, `fit` returns an error naming both counts
-  and the segments.
+  and the segments. With `phases`, it returns an error when a listed phase is not in the recording.
 
 `fit` reads the data with the module's own machine credentials. No extra key config is needed.
 
@@ -286,6 +317,8 @@ A **visual goal** has these fields:
 
 Recommended pattern: `find` from a clear view, then `run` a pose goal at `in_frame`. At the ready pose
 the arm can hide low handles from the camera, so look from the reset pose first.
+
+Use a camera policy such as ACT, through the VLA service, when the target can't be given as a pose.
 
 Vision setup: one `viam:vision:detections-to-segments` segmenter per camera (registry module 1.4.0) over
 a detector, as in `examples/sim-drawers.json`.
@@ -339,24 +372,29 @@ viam train submit custom from-registry --org-id <org-id> --dataset-id <dataset i
 
 | Argument | Meaning |
 |---|---|
-| `like` | Required. The built-in skill whose layout to follow: `drawer_open` or `wipe_patch`. |
+| `like` | Required. The built-in skill whose layout to follow: `drawer_open`, `wipe_patch` or `pick_place`. |
 | `skill` | Required. The trained skill's name, `[A-Za-z0-9_-]{1,64}`. |
 | `recorder` | The recorder's component name, default `recorder`. |
+| `method` | Optional. Only `dmp`, the default. Any other value fails the job. |
 
 The job reads the readings of the `recorder` component. It skips a sequence, with the reason in
 `report.json`, when the goal or a param is missing, changes mid-sequence or is NaN; when a param is outside
-`like`'s range; or when the phase count doesn't match `like`. It fails with fewer than 2 good
+`like`'s range; when the phase count doesn't match `like` (for a `like` with `phases`, only when a listed phase
+is not in the recording, so extra phases are fine); or, for a `like` with a `via`, when the first
+reading's prop position is missing or not finite. It fails with fewer than 2 good
 demonstrations. Each submit creates one new version of the model package.
 
 ### What it writes
 
 - `skill.json`: the skill, `demo.sequences` listing the sequences used.
 - `report.json`: the sequences used and skipped (with reasons) and, per segment, `samples` and
-  `fit_error_mm` per demonstration (`dmp` segments), and `spread_mm` for goal-frame segments.
+  `fit_error_mm` per demonstration (`dmp` segments), and `spread_mm` for goal-frame and via-frame segments.
+  One top-level `fit_s` is the time in seconds to load the data, fit and write `skill.json`.
 - `model_metrics.json`: the mean fit error and the spread per segment, shown on the model's page.
 
 `spread_mm` is how far the demonstrations disagree: the largest path distance (max over points, nearest-point,
-so timing differences don't count) of any demonstration's normalised goal-frame path from the average.
+so timing differences don't count) of any demonstration's normalised path, in the segment's own frame, from
+the average.
 
 To run it locally on a `viam dataset export`, from the extracted tarball: `python -m model.training
 --sequences_file ... --tabular_data_file ... --binary_data_file ... --model_output_directory out
@@ -380,7 +418,7 @@ skill and `fit` can't shadow it.
 ### What averaging does
 
 - **Each demonstration is prepared as `fit` does:** trimmed, split by phase, resampled to 10 ms and expressed in
-  its own goal frame.
+  its own goal frame (a via-frame segment in its own via frame).
 - **Scaled segments are normalised.** A wipe is scaled back to `like`'s demo patch (200 x 200) before
   averaging, so patches of different sizes line up. A `keep_speed` segment's duration is rescaled with it.
 - **`dmp` segments:** each demonstration is fitted separately and the weights are averaged, per segment.
@@ -397,7 +435,18 @@ Limits:
   fit error but no spread. Demonstrations toward cabinets facing different ways average shapes rotated against
   each other, so bends can partly cancel. The ends are pinned and the plan is still checked, so the result is
   safe, only smoother.
-- There is no model of variation between demonstrations (no ProMP): the skill is a mean.
+- There is no model of variation between demonstrations: the skill is a mean.
+
+## How many demonstrations
+
+These are results on a simulated xArm6.
+
+- 10 demonstrations matched 50 on pick and place, and on the drawers the demonstrations used.
+- With 10, one of three drawers on a cabinet the demonstrations never used failed on every run (0 of 6). With
+  50, all three opened.
+- Record about 10, and more when targets will sit beyond the demonstrated area.
+- Wiping was weaker: with 50 demonstrations DMP wiped 44% of patches inside the demonstrated sizes and 15%
+  outside, and nearly all failures were refused at planning, before the arm moved.
 
 ## Acceptance
 
@@ -434,6 +483,6 @@ would also produce. It is a known limit, and every behaviour check above passed.
 ## Development
 
 ```sh
-uv run pytest -q    # 190 tests, no machine needed
+uv run pytest -q    # 248 tests, no machine needed
 ./run.sh            # the module's entrypoint (uv run src/main.py)
 ```
