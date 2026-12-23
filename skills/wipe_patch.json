@@ -26,6 +26,7 @@
    "name": "approach",
    "kind": "dmp",
    "frame": "world",
+   "fallback": "joint",
    "fit": {
     "type": "cartesian",
     "dt": 0.01,

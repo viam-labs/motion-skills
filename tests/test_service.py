@@ -9,6 +9,7 @@ import pytest
 from motion_skills.kinematics import Box, Chain, Scene
 from motion_skills.cloud import Recording
 from motion_skills.service import DmpSkills, Runner
+from motion_skills.skill import from_dict, load
 
 ROOT = Path(__file__).resolve().parents[1]
 UR5E = json.loads((ROOT / "tests" / "fixtures" / "ur5e_kinematics.json").read_text())
@@ -76,6 +77,18 @@ async def test_plan_never_moves():
     assert r.arm.calls == [] and r.gripper.calls == []
 
 
+async def test_wipe_patch_plan_and_export_carry_the_fallback():
+    r = runner()
+    out = await r.do({"plan": {"skill": "wipe_patch", "goal": GOAL, "params": {}}})
+    assert out["ok"] and out["fallback"] is None, out  # the taught plan passes on the UR5e
+    assert from_dict(await r.do({"export": "wipe_patch"})).segments[1].fallback == "joint"
+
+
+def test_only_wipe_patch_opts_in_to_the_fallback():
+    opted = {p.stem: [s.name for s in load(p).segments if s.fallback] for p in (ROOT / "skills").glob("*.json")}
+    assert {k: v for k, v in opted.items() if v} == {"wipe_patch": ["approach"]}
+
+
 async def test_run_plays_in_order():
     r = runner()
     out = await r.do({"run": {"skill": "wipe_patch", "goal": GOAL, "params": {"w_mm": 300}}})
@@ -96,6 +109,33 @@ async def test_run_refuses_on_a_failed_check():
     out = await r.do({"run": {"skill": "wipe_patch", "goal": {**GOAL, "frame": "world"}, "params": {}}})
     assert not out["ok"] and out["failed"][0]["check"] == "clearance"
     assert r.arm.calls == [] and r.gripper.calls == []
+
+
+def moved_by(deg):
+    """A state whose second joint reading has the wrist off by deg: the arm moved while planning."""
+    state = FakeState()
+    reads = iter([READY, READY + np.radians([0.0, 0.0, 0.0, -0.3, deg, 0.0])])
+
+    async def joints():
+        return next(reads).copy()
+
+    state.joints = joints
+    return state
+
+
+@pytest.mark.parametrize("deg", [1.1, -1.1])
+async def test_run_refuses_when_the_arm_moved_while_planning(deg):
+    r = runner(moved_by(deg))
+    out = await r.do({"run": {"skill": "wipe_patch", "goal": GOAL, "params": {}}})
+    assert not out["ok"] and "moved while planning" in out["error"] and "1.1 deg" in out["error"], out
+    assert r.arm.calls == [] and r.gripper.calls == []
+
+
+async def test_run_moves_when_the_joints_are_within_a_degree():
+    r = runner(moved_by(0.9))
+    out = await r.do({"run": {"skill": "wipe_patch", "goal": GOAL, "params": {}}})
+    assert out["ok"], out
+    assert r.gripper.calls == ["grab", "open"]
 
 
 async def test_bad_params_rejected():

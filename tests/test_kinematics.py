@@ -1,12 +1,25 @@
+import copy
 import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 
-from motion_skills.kinematics import Box, CapsuleObstacle, Chain, Scene, rot_y, rot_z, segment_distance
+from motion_skills.kinematics import (
+    Box,
+    CapsuleObstacle,
+    Chain,
+    Scene,
+    angle_between_deg,
+    ov_to_matrix,
+    rot_y,
+    rot_z,
+    segment_distance,
+)
 
 UR5E = json.loads((Path(__file__).parent / "fixtures" / "ur5e_kinematics.json").read_text())
 HOME = np.radians([-90.0, -90.0, 90.0, -90.0, -90.0, 0.0])
+READY = np.radians([-180.0, -90.0, 90.0, -90.0, -90.0, 0.0])  # as in test_plan
 
 
 def test_chain_from_dict_round_trips_ik():
@@ -120,3 +133,78 @@ def test_vectorised_clearances_match_the_loop_reference_on_random_scenes():
             got, want = scene.clearances(chain, q), _ref_clearances(scene, chain, q)
             assert list(got) == list(want)
             assert np.allclose(list(got.values()), list(want.values()), atol=1e-6, rtol=0)
+
+
+XARM6 = Chain.from_file(Path(__file__).parent / "fixtures" / "xarm6_kinematics.json")
+START = np.radians([2.4614, -1.8401, -19.7135, 1.8472, -67.8467, 271.5265])
+TARGET = (ov_to_matrix(0, 0, -1, 90), np.array([250.0, -180.0, 325.0]))  # flange pointing down
+
+
+def test_ik_all_finds_every_distinct_pose_nearest_first():
+    sols = XARM6.ik_all(*TARGET, START)
+    assert len(sols) >= 2
+    for q in sols:
+        r, p = XARM6.fk(q)
+        assert XARM6.in_limits(q)
+        assert np.linalg.norm(p - TARGET[1]) < 0.1
+        assert angle_between_deg(r, TARGET[0]) < 0.01
+    moves = [np.abs(q - START).max() for q in sols]
+    assert moves == sorted(moves)
+    assert all(np.abs(a - b).max() >= 0.01 for i, a in enumerate(sols) for b in sols[i + 1 :])
+    assert min(q[4] for q in sols) < 0 < max(q[4] for q in sols)  # both wrist configurations
+    assert np.array_equal(sols, XARM6.ik_all(*TARGET, START))
+    for q in sols:  # no joint could be a whole turn closer to START and still be in limits
+        for turn in 2 * np.pi * np.vstack([np.eye(6), -np.eye(6)]):
+            assert not XARM6.in_limits(q + turn) or np.abs(q + turn - START).sum() >= np.abs(q - START).sum()
+
+
+def test_ik_all_respects_tight_limits():
+    tight = copy.deepcopy(XARM6)
+    tight.joints[5].lo, tight.joints[5].hi = np.radians([-90.0, 90.0])
+    # START has joint 6 at 271 deg; from the same pose a turn back, inside the tight limits
+    sols = tight.ik_all(*TARGET, START - [0, 0, 0, 0, 0, 2 * np.pi])
+    assert sols
+    assert all(tight.in_limits(q) for q in sols)
+    assert all(np.linalg.norm(tight.fk(q)[1] - TARGET[1]) < 0.1 for q in sols)
+
+
+def test_ik_all_out_of_reach_is_empty():
+    assert XARM6.ik_all(TARGET[0], np.array([2500.0, 0, 325]), START) == []
+
+
+def test_self_clearance_is_positive_in_ordinary_poses():
+    assert Scene([]).self_clearance(XARM6, START)[0] > 0
+    assert Scene([]).self_clearance(Chain(UR5E), READY)[0] > 0  # base and upper arm sit ~5 mm apart
+
+
+def test_self_clearance_is_negative_when_folded_onto_itself():
+    q = np.zeros(6)
+    q[2] = XARM6.joints[2].hi  # elbow folded as far as it goes
+    gap, pair = Scene([]).self_clearance(XARM6, q)
+    assert gap < 0
+    assert pair == "base_top and lower_forearm"
+
+
+FAR_TOOL = [(np.array([0.0, 0.0, 1e6]), np.array([0.0, 0.0, 1e6]), 1.0)]
+
+
+def only_capsules(*keep):
+    chain = copy.deepcopy(XARM6)
+    for link in chain.links:
+        if link.name not in keep:
+            link.capsule = None
+    return chain
+
+
+def test_self_clearance_neighbours_are_by_position_in_the_arm():
+    """upper_forearm has no capsule, which must not make upper_arm and lower_forearm neighbours."""
+    q = np.zeros(6)
+    q[2] = XARM6.joints[2].hi
+    gap, pair = Scene([], tool_capsules=FAR_TOOL).self_clearance(only_capsules("upper_arm", "lower_forearm"), q)
+    assert pair == "upper_arm and lower_forearm" and gap < 0
+
+
+def test_self_clearance_raises_when_nothing_can_be_compared():
+    for chain in (only_capsules(), only_capsules("gripper_mount")):
+        with pytest.raises(ValueError, match="no two bodies"):
+            Scene([]).self_clearance(chain, START)

@@ -1,9 +1,13 @@
+import json
+
 import numpy as np
 import pytest
 import pytransform3d.rotations as pr
 
 from motion_skills.dmp import DT
 from motion_skills.fit import FitError, check_synced, fit_skill, resample, rows, split, still
+from motion_skills.skill import from_dict
+from tests.demos import ROOT, npz, samples
 
 
 def sample(t, x, phase, y=0.0, z=0.0, theta=0.0):
@@ -107,3 +111,12 @@ def test_fit_skill_params_validated():
     for params, msg in (({"x": 1}, "'x'"), ({"w_mm": True}, "finite"), ({"w_mm": float("nan")}, "finite"), ({"w_mm": "1"}, "finite")):
         with pytest.raises(FitError, match=msg):
             fit_skill(like, [], None, params, "n", "s")
+
+
+def test_fit_keeps_the_layouts_joint_fallback():
+    rec = npz("wipe")
+    goal = (np.eye(3), np.load(ROOT / "tests" / "fixtures" / "reference_paths.npz")["wipe/goal_p"])
+    like = json.loads((ROOT / "skills" / "wipe_patch.json").read_text())
+    next(s for s in like["segments"] if s["name"] == "approach")["fallback"] = "joint"
+    skill, _ = fit_skill(like, samples(rec), goal, {"w_mm": 200, "h_mm": 200}, "w", "seq")
+    assert from_dict(skill).segments[1].fallback == "joint"

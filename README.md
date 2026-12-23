@@ -36,7 +36,7 @@ Sim configs are in [`examples/`](examples): `sim-drawers.json` and `sim-wipe.jso
 | `floor_z_mm` | World z of the floor, default 0. |
 | `min_clearance_mm` | Smallest allowed clearance, default 10. |
 | `playback` | `waypoint_ms` (default 20), `max_joint_deg_s` (default 60) and `grab_settle_s` (default 0). A segment faster than the cap is retimed. `grab_settle_s` waits that many seconds before each gripper `grab`, so the arm settles first. It must be finite and not negative. |
-| `skip_links` | Arm links left out of the clearance check. Default `["base_link", "shoulder_link"]` (UR5e names). On the xArm6 set `["base", "base_top"]`. |
+| `skip_links` | Arm links left out of the obstacle clearance check (the fallback's self-collision check still includes them). Default `["base_link", "shoulder_link"]` (UR5e names). On the xArm6 set `["base", "base_top"]`. |
 | `vision` | Vision services a visual goal may use. They are dependencies. |
 | `recorder` | The recorder sensor's name. Required for `fit`. |
 | `tool` | Optional `{length_mm, radius_mm}`: one capsule for the tool, instead of the gripper's geometries. |
@@ -73,7 +73,7 @@ can't be met or a plan that fails its checks, a `failed` list of `{check, segmen
 {"ok": true, "duration_s": 16.4,
  "checks": {"reach": {"ok": true}, "limits": {"ok": true}, "flip": {"ok": true}, "speed": {"ok": true},
             "continuity": {"ok": true}, "clearance": {"ok": true, "closest_mm": 12.3}},
- "failed": [], "retimed": {}, "closest_mm": 12.3,
+ "failed": [], "fallback": null, "retimed": {}, "closest_mm": 12.3,
  "goal": {"source": "pose"}, "tool": "gripper geometries (14 capsules)"}
 ```
 
@@ -81,7 +81,8 @@ can't be met or a plan that fails its checks, a `failed` list of `{check, segmen
 run of consecutive arm segments, gripper segments between them. It returns the plan result plus
 `moves` (per move: `segments`, `duration_s`, `end_error_mm`) and `warnings`. A plan that fails is not
 played. A failure mid-run stops the arm and returns `ok: false`, `error` and `segments`. One run at a
-time: a second returns `a run is in progress`. Same arguments as `plan`. A `run` that played also returns
+time: a second returns `a run is in progress`. `run` also refuses to move if a joint is more than 1 degree
+from where it was when planning started (the arm moved while planning). Same arguments as `plan`. A `run` that played also returns
 `plan_ms`, the time from the request to the start of playback.
 
 **Via frame.** A skill with a top-level `"via": {"prop": "<name>"}`, like `pick_place`, has segments with
@@ -91,6 +92,29 @@ defaults to `world`. It takes a pose only, not a visual goal. Missing coordinate
 goal's. A missing `pose`, or a value in it that is not a finite number, is refused with an error. A skill without `via` refuses the field. Only the
 via's position is used: the via frame is the goal's rotation at the via position, and a rotation in the
 `via` request is ignored.
+
+**Joint-space fallback.** A segment with `"fallback": "joint"`, like `wipe_patch`'s `approach`, has a
+second way to get there. It is allowed only on a skill's first motion, and only if that is a `dmp` in the
+`world` frame. `"joint"` is the only value. `plan` and `run` always try the taught approach first. Only if that
+plan fails a check do they replace the approach with a move in joint space, a straight line between joint
+positions. They try arm poses at the approach's end, smallest move first, and use the first it finds whose whole
+plan passes. A pose is also skipped if the arm would collide with itself anywhere in the plan. If none passes,
+you get the taught plan's failures. `plan` and `run` return `fallback`: the replaced segment's name, or `null`.
+On a fallback plan only the tool may touch the object the goal belongs to; the arm's links must keep
+`min_clearance_mm` from it too.
+
+**The joint move goes where nobody demonstrated.** A joint can swing over 200 degrees, and the approach may
+take longer. List everything within the arm's reach in `obstacles`, and know what is checked:
+
+- Only links with capsule (or sphere) shapes are checked. Links with box or mesh shapes are not checked against
+  obstacles or for self-collision. On the xArm6 the wrist and upper forearm are boxes, so keep extra room
+  around the arm.
+- Links in `skip_links` are not checked against obstacles. They are still checked for self-collision.
+- A `tool` radius wide enough to overlap a wrist link makes every arm pose fail the self-collision check, so
+  the fallback never applies.
+
+A skill from `fit`, training or `export` keeps the line from the skill it came from. A skill fitted or trained
+before `wipe_patch` had it needs `"fallback": "joint"` added to its `approach` by hand.
 
 **`stop`** cancels a run and stops the arm. Returns `{"ok": true}`. The run in progress returns
 `{"ok": false, "error": "stopped"}`.
@@ -480,9 +504,22 @@ normalised path cuts the corners (x extent 196.7 mm against about 200). The othe
 1.8 to 4.9 mm from each other. This is real disagreement between demonstrations, which a human demonstrator
 would also produce. It is a known limit, and every behaviour check above passed.
 
+The joint-space fallback, on the simulated xArm6 with `wipe_patch` trained from 50 demonstrations. Same 70 starts
+and patch sizes with and without it, first try only:
+
+| Patches | Taught approach only | With the fallback |
+|---|---|---|
+| 120x120, 200x200, 300x200 (inside the demonstrated sizes) | 22/50 | 48/50 |
+| 200x300, 200x360, 300x300, 400x200, 400x360 (outside) | 3/20 | 12/20 |
+
+Success is at least 95 % coverage with contact held throughout. The 25 that worked before still work and don't
+use the fallback. All 8 misses outside are 400 mm wide: at least 99 % covered, but the pad lost contact for part
+of the wipe. Inside, one did the same, and one never started because the arm couldn't reach its start pose.
+A plan that uses the fallback takes longer, up to 43 s here.
+
 ## Development
 
 ```sh
-uv run pytest -q    # 248 tests, no machine needed
+uv run pytest -q    # 284 tests, no machine needed
 ./run.sh            # the module's entrypoint (uv run src/main.py)
 ```

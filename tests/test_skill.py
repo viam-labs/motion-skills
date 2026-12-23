@@ -71,6 +71,30 @@ def test_invalid_skills_are_rejected(mutate, message):
         from_dict(bad(mutate))
 
 
+def test_first_motion_world_dmp_can_opt_in_to_a_joint_fallback():
+    assert from_dict(BASE).segments[1].fallback is None
+    s = from_dict(bad(lambda d: d["segments"][1].update(fallback="joint")))
+    assert s.segments[1].fallback == "joint"  # BASE's gripper grab comes first and doesn't count
+
+
+@pytest.mark.parametrize("value", ["cartesian", True, ""])
+def test_fallback_only_takes_joint(value):
+    with pytest.raises(SkillError, match='fallback must be "joint"'):
+        from_dict(bad(lambda d: d["segments"][1].update(fallback=value)))
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda d: (d["segments"].pop(1), d["segments"][1].update(fallback="joint")),  # replay
+    lambda d: (d["segments"].pop(1), d["segments"].pop(1), d["segments"][1].update(fallback="joint")),  # goal dmp
+    lambda d: d["segments"][0].update(fallback="joint"),  # gripper
+    lambda d: (d["segments"][1].update(fallback="joint"),  # world dmp after another motion
+               d["segments"].insert(1, copy.deepcopy(d["segments"][2]))),
+])
+def test_fallback_needs_the_first_motion_to_be_a_world_dmp(mutate):
+    with pytest.raises(SkillError, match="fallback needs a world-frame dmp that is the skill's first motion"):
+        from_dict(bad(mutate))
+
+
 def test_params_default_to_demo_and_are_range_checked():
     s = from_dict(BASE)
     assert resolve_params(s, {}) == {"w_mm": 200}
