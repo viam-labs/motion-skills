@@ -16,8 +16,8 @@ can't be given as a pose, use a camera policy such as ACT instead.
 
 ## Quick start
 
-You need an arm and a gripper on a Viam machine, both in the frame system. The arm must report its kinematics and
-support `MoveThroughJointPositions`.
+You need an arm and a gripper on a Viam machine, both in the frame system. The arm must report its kinematics in
+Viam's SVA format, with only revolute joints, and support `MoveThroughJointPositions`.
 
 1. Add the module and service to the machine's config. This one uses the built-in `drawer_open`:
 
@@ -62,8 +62,8 @@ keeping people clear.
 
 - **Nothing here has run on a real arm.** See the [simulated results](docs/results.md), including the failures.
 - **Only obstacles you list are checked**, plus the floor. Obstacles must be boxes or capsules.
-- **Some arm links aren't checked.** Links shaped as boxes or meshes are skipped, and so are `skip_links`. On the
-  xArm6 that leaves out the wrist and upper forearm, so leave extra room around them.
+- **Some arm links may not be checked.** `skip_links` are left out of the obstacle check. A link shape that can't be
+  used, such as a mesh, is left out of every check, and its link is named in the result's `unchecked_links`.
 - **`wipe_patch` can take a path nobody demonstrated.** If the taught approach fails its checks, it may swing a
   joint over 200 degrees instead. See [Joint-space fallback](docs/dmp.md#docommand).
 - **The arm may touch what the goal belongs to**, such as the table it wipes, because the skill needs contact there.
@@ -86,7 +86,7 @@ uv run --with pytest-xdist pytest -q -n auto    # no machine needed
 ```
 
 To run your checkout on a machine, add it as a local module whose `executable_path` is `run.sh`. To release, push a
-plain semver tag such as `0.3.0`: GitHub Actions tests it and publishes it to the registry.
+plain semver tag such as `0.4.0`: GitHub Actions tests it and publishes it to the registry.
 
 ## License
 

@@ -90,6 +90,21 @@ def test_only_wipe_patch_opts_in_to_the_fallback():
     assert {k: v for k, v in opted.items() if v} == {"wipe_patch": ["approach"]}
 
 
+async def test_plan_names_links_it_cannot_check(monkeypatch):
+    req = {"plan": {"skill": "wipe_patch", "goal": GOAL}}
+    assert (await runner().do(req))["unchecked_links"] == []
+    spec = json.loads(json.dumps(UR5E))
+    for x in spec["links"]:
+        if x["id"] in ("forearm_link", "upper_arm_link"):
+            x["geometry"] = {"type": "mesh"}
+
+    async def chain(self):
+        return Chain(spec)
+
+    monkeypatch.setattr(FakeState, "chain", chain)
+    assert (await runner().do(req))["unchecked_links"] == ["upper_arm_link", "forearm_link"]
+
+
 async def test_run_plays_in_order():
     r = runner()
     out = await r.do({"run": {"skill": "wipe_patch", "goal": GOAL, "params": {"w_mm": 300}}})
@@ -189,7 +204,7 @@ async def test_visual_goal_bad_front_rejected():
 
 from types import SimpleNamespace
 
-from viam.proto.common import Geometry, GeometriesInFrame, Mesh, PoseInFrame, Pose, RectangularPrism, Sphere, Vector3
+from viam.proto.common import Geometry, GeometriesInFrame, KinematicsFileFormat, Mesh, PoseInFrame, Pose, RectangularPrism, Sphere, Vector3
 
 from motion_skills import service as svc_mod
 from motion_skills.skill import SkillError
@@ -236,6 +251,18 @@ async def test_mesh_obstacle_rejected(monkeypatch):
     mesh = Geometry(center=Pose(o_z=1), mesh=Mesh(content_type="ply", mesh=b""), label="hull")
     with pytest.raises(SkillError, match="mesh"):
         await state_with(monkeypatch, [mesh]).obstacles(["cab"], None)
+
+
+async def test_unreadable_kinematics_are_a_skill_error():
+    spec = json.loads((ROOT / "tests" / "fixtures" / "arms" / "lite6.json").read_text())
+    spec["joints"][0]["type"] = "prismatic"
+
+    class Arm:
+        async def get_kinematics(self):
+            return KinematicsFileFormat.KINEMATICS_FILE_FORMAT_SVA, json.dumps(spec).encode()
+
+    with pytest.raises(SkillError, match="prismatic"):
+        await svc_mod.MachineState(arm=Arm(), arm_name="arm").chain()
 
 
 async def test_vision_objects_converted_from_camera_frame(monkeypatch):

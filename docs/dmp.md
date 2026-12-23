@@ -22,6 +22,9 @@ so they only fit a tool of the same length. For anything else, use them as the `
 
 Example service configs are in [`examples/`](../examples): `sim-drawers.json` (with a visual goal) and `sim-wipe.json`.
 
+Every `plan` and `run` reads the arm's `GetKinematics`. It must return Viam's SVA format, with only revolute joints
+in one chain. URDF, DH, prismatic joints and branches are refused with an error.
+
 | Attribute | Meaning |
 |---|---|
 | `arm` | Required. The arm component's name. |
@@ -29,9 +32,9 @@ Example service configs are in [`examples/`](../examples): `sim-drawers.json` (w
 | `skills` | Your name for each skill, mapped to a built-in skill (`drawer_open`, `wipe_patch`, `pick_place`) or the path of a skill file (with a `/` or ending in `.json`). A bad file or unknown name fails the config. |
 | `obstacles` | Names of components or services whose `GetGeometries` are obstacles (boxes and capsules only). |
 | `floor_z_mm` | World z of the floor, default 0. |
-| `min_clearance_mm` | Smallest allowed clearance, default 10. |
+| `min_clearance_mm` | Smallest allowed clearance, default 10. The xArm6's wrist comes within about 3 mm of the table on some `wipe_patch` approaches, which the default refuses. If the skill has a [joint-space fallback](#docommand), as the built-in `wipe_patch` does, the planner then tries the joint move. |
 | `playback` | `waypoint_ms` (default 20), `max_joint_deg_s` (default 60) and `grab_settle_s` (default 0). A segment faster than the cap is retimed. `grab_settle_s` waits that many seconds before each gripper `grab`, so the arm settles first. It must be finite and not negative. |
-| `skip_links` | Arm links left out of the obstacle clearance check (the fallback's self-collision check still includes them). Default `["base_link", "shoulder_link"]` (UR5e names). On the xArm6 set `["base", "base_top"]`. |
+| `skip_links` | Arm links left out of the obstacle clearance check (the fallback's self-collision check still includes them). Default `["base_link", "shoulder_link"]` (UR5e names). On the xArm6 set `["base", "base_top"]`. List every link that sits on the floor or its mount, or each plan is refused for the floor. |
 | `vision` | Vision services a visual goal may use. They are dependencies. |
 | `recorder` | The recorder sensor's name. Required for `fit`. |
 | `tool` | Optional `{length_mm, radius_mm}`: one capsule for the tool, instead of the gripper's geometries. |
@@ -69,7 +72,7 @@ can't be met or a plan that fails its checks, a `failed` list of `{check, segmen
  "checks": {"reach": {"ok": true}, "limits": {"ok": true}, "flip": {"ok": true}, "speed": {"ok": true},
             "continuity": {"ok": true}, "clearance": {"ok": true, "closest_mm": 12.3}},
  "failed": [], "fallback": null, "retimed": {}, "closest_mm": 12.3,
- "goal": {"source": "pose"}, "tool": "gripper geometries (14 capsules)"}
+ "goal": {"source": "pose"}, "tool": "gripper geometries (14 capsules)", "unchecked_links": []}
 ```
 
 **`run`** plans, and if every check passes, plays: arm segments as one `MoveThroughJointPositions` per
@@ -101,12 +104,16 @@ On a fallback plan only the tool may touch the object the goal belongs to; the a
 **The joint move goes where nobody demonstrated.** A joint can swing over 200 degrees, and the approach may
 take longer. List everything within the arm's reach in `obstacles`, and know what is checked:
 
-- Only links with capsule (or sphere) shapes are checked. Links with box or mesh shapes are not checked against
-  obstacles or for self-collision. On the xArm6 the wrist and upper forearm are boxes, so keep extra room
-  around the arm.
+- Links shaped as capsules, spheres or boxes are checked, and a cylinder is checked as the box around it. A link
+  shape that can't be used, such as a mesh, is left out of every check, and `plan` and `run` name its link in
+  `unchecked_links`.
 - Links in `skip_links` are not checked against obstacles. They are still checked for self-collision.
-- A `tool` radius wide enough to overlap a wrist link makes every arm pose fail the self-collision check, so
-  the fallback never applies.
+- A `tool` radius wide enough to overlap a link other than the one it is mounted on makes every arm pose fail the
+  self-collision check, so the fallback never applies. How wide is too wide depends on the
+  arm's wrist. With a tool starting at the flange, a 50 mm radius overlaps another link in every pose on the Lite6,
+  xArm850 and CR10A, and 35 mm already does on the xArm850. On the Lite6 a 20 mm one mostly doesn't.
+- Some arm models have links that overlap in ordinary poses, such as the ViperX 300's base and upper arm. The
+  self-collision check then rejects every joint move, so the fallback can't be used on those arms.
 
 A skill from `fit`, training or `export` keeps the line from the skill it came from. A skill fitted or trained
 before `wipe_patch` had it needs `"fallback": "joint"` added to its `approach` by hand.

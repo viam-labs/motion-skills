@@ -1,4 +1,4 @@
-# Publishes a registry version for every pushed semver tag, e.g. `git tag 0.3.0 && git push origin 0.3.0`.
+# Publishes a registry version for every pushed semver tag, e.g. `git tag 0.4.0 && git push origin 0.4.0`.
 # The tag is the version, so no leading "v". Needs the repo secrets viam_key_id and viam_key_value.
 # See https://github.com/viamrobotics/build-action
 on:

@@ -218,12 +218,13 @@ def test_fallback_returns_the_taught_failures_when_no_arm_pose_passes():
 
 
 def test_fallback_move_is_checked_against_obstacles(swung):
-    """A post on the nearest passing move's flange path: the other arm pose is used instead."""
+    """A post on the nearest passing move's flange path. The other arm pose misses it with the tool but puts the wrist 53 mm inside."""
     approach = arm_steps(swung)[0]
     mid = approach.p[len(approach.p) // 2]
-    p = patch_plan(obstacles=[Box("post/box", mid - 20, mid + 20)])
-    assert p.ok and p.fallback == "approach", p.failed
-    assert not np.allclose(arm_steps(p)[0].q[-1], approach.q[-1], atol=0.01)
+    post = [Box("post/box", mid - 20, mid + 20)]
+    p = patch_plan(obstacles=post)
+    assert not p.ok and p.fallback is None
+    assert p.failed == patch_plan(fallback=False, obstacles=post).failed
 
 
 def test_fallback_rejects_a_self_colliding_pose(monkeypatch, taught):
